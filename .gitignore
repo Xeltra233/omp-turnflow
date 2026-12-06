@@ -1,0 +1,4 @@
+/goal/
+/goal-*/
+/node_modules/
+*.log

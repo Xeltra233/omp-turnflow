@@ -1,0 +1,11 @@
+compaction:
+  enabled: false
+  methodOrder: [soft]
+  keepRecentTokens: 128
+  autoContinue: false
+retry:
+  enabled: false
+providers:
+  cacheWarming: off
+mcp:
+  enabled: false

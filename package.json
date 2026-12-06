@@ -1,0 +1,13 @@
+{
+  "name": "omp-turnflow",
+  "version": "0.1.0",
+  "description": "Compact omp only after a session_turn_limit_exceeded error.",
+  "type": "module",
+  "files": ["index.js", "README.md"],
+  "omp": {
+    "extensions": ["./index.js"]
+  },
+  "scripts": {
+    "test": "node --test test/*.test.js"
+  }
+}
