@@ -2,17 +2,49 @@
 
 只在模型返回 `param=session_turn_limit_exceeded` 时调用 omp 自带的上下文压缩。无运行时依赖。
 
-## 加载
+## 安装（推荐）
 
-在需要使用插件的项目目录中启动：
+先安装 omp 和 Git，确保 `omp`、`git` 都在 PATH 中。已验证 omp 19.2.1；安装插件不需要另装 Bun，也不需要运行 `npm install`。
+
+从 GitHub 安装到当前用户的 omp 插件目录：
+
+```powershell
+omp plugin install github:Xeltra233/omp-turnflow
+```
+
+检查安装结果：
+
+```powershell
+omp plugin list
+```
+
+确认列表中有已启用的 `omp-turnflow`，然后关闭并重新启动 omp。此后在任意项目直接运行 `omp` 即可自动加载，不需要每次传入 `-e`。
+
+### 卸载
+
+```powershell
+omp plugin uninstall omp-turnflow
+```
+
+卸载后重新启动 omp。
+
+## 临时加载（不安装）
+
+如果只想试用或调试，先下载源码：
+
+```powershell
+git clone https://github.com/Xeltra233/omp-turnflow.git
+```
+
+在需要使用插件的项目目录中，指定下载后的插件目录：
 
 ```powershell
 omp -e "C:/path/to/omp-turnflow"
 ```
 
-路径指向本插件目录；移动目录后相应修改路径。无需 `npm install`。也可以把 `index.js` 单独复制为目标项目的 `.omp/extensions/turnflow.js`，由新启动的 omp 自动加载。只选一种加载方式，避免把多个副本同时加载。
+把路径替换为实际的绝对路径。停用时去掉 `-e` 参数，重新启动 omp。
 
-本项目没有修改全局配置或安装到全局扩展目录。停用时去掉 `-e` 参数，或移除自己复制的扩展文件，重新启动 omp。
+也可以只为一个项目安装：将仓库中的 `index.js` 复制为该项目的 `.omp/extensions/turnflow.js`（目录不存在则先创建），重新启动 omp。卸载时删除这份文件并重启。全局安装、项目复制和临时加载只选一种，避免重复加载多个副本。
 
 ## 精确边界
 
