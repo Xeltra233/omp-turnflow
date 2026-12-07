@@ -9,7 +9,8 @@ import { fileURLToPath } from "node:url";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 
-test("real omp loads the package and commits only the turn-limit compaction", { timeout: 30000 }, async () => {
+for (const trigger of ["trigger-limit", "trigger-limit-retryable"]) {
+test(`real omp serializes slow compaction with retry enabled: ${trigger}`, { timeout: 30000 }, async () => {
   const temporary = await mkdtemp(join(tmpdir(), "omp-turnflow-"));
   const workspace = join(temporary, "workspace");
   await mkdir(workspace);
@@ -102,7 +103,8 @@ test("real omp loads the package and commits only the turn-limit compaction", { 
     for (const text of ["trigger-network", "trigger-balance", "trigger-model"]) await prompt(text);
     assert.equal(frames.filter(f => f.type === "manual_compaction_start").length, 0);
 
-    const start = await prompt("trigger-limit");
+    await command("set_auto_retry", { enabled: true });
+    const start = await prompt(trigger);
     const compacted = await waitFor(f => f.type === "manual_compaction_end", start);
     assert.equal(compacted.aborted, false, JSON.stringify(compacted));
     assert.equal(compacted.errorMessage, undefined, JSON.stringify(compacted));
@@ -113,6 +115,8 @@ test("real omp loads the package and commits only the turn-limit compaction", { 
     assert.match(compactions[0].summary, /TURNFLOW_TEST_SUMMARY/);
     assert.ok(compactions[0].firstKeptEntryId);
     assert.equal(frames.filter(f => f.type === "agent_start").length, 5, "no automatic continuation");
+    assert.equal(frames.slice(start).filter(f => f.type === "agent_start").length, 1,
+      "the rejected request must not be retried before or during slow compaction");
 
     const resumed = await prompt("continue-manually");
     assert.ok(frames.slice(resumed).some(f => f.type === "message_end" &&
@@ -120,9 +124,15 @@ test("real omp loads the package and commits only the turn-limit compaction", { 
       "the real provider call must see the persisted summary");
     assert.equal(frames.filter(f => f.type === "manual_compaction_start").length, 1);
     assert.deepEqual(frames.filter(f => f.type === "extension_error"), []);
+    const network = await prompt("retry-network-once");
+    assert.ok(frames.slice(network).some(f => f.type === "auto_retry_start"),
+      "ordinary network-error retry must remain enabled");
+    assert.ok(frames.slice(network).some(f => f.type === "message_end" &&
+      f.message?.content?.some(b => b.type === "text" && b.text === "NETWORK_RECOVERED")));
+    assert.equal(frames.filter(f => f.type === "manual_compaction_start").length, 1);
     child.stdin.end();
     assert.deepEqual(await exited, { code: 0, signal: null }, stderr);
-    console.log(`omp RPC: pid=${child.pid}, compact=1, excluded-errors=3, continuation=0, summary-replay=ok, exit=0`);
+    console.log(`omp RPC: pid=${child.pid}, trigger=${trigger}, slow-compact=1, stale-request-retry=0, network-retry=ok, summary-replay=ok, exit=0`);
   } finally {
     lines.close();
     if (child.exitCode === null && child.signalCode === null) child.kill();
@@ -130,3 +140,4 @@ test("real omp loads the package and commits only the turn-limit compaction", { 
     await rm(temporary, { recursive: true, force: true });
   }
 });
+}

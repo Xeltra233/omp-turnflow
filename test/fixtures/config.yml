@@ -5,6 +5,8 @@ compaction:
   autoContinue: false
 retry:
   enabled: false
+  baseDelayMs: 10
+  maxRetries: 2
 providers:
   cacheWarming: off
 mcp:

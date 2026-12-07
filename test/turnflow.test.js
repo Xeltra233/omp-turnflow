@@ -4,23 +4,21 @@ import turnflow from "../index.js";
 
 const limit = "400 当前会话模型已回复 105 轮，达到上限。This conversation has reached 105 model\n turns. (type=invalid_request_error param=session_turn_limit_exceeded)\n raw-http-request=C:\\logs\\request.json";
 const assistant = (errorMessage = limit, extra = {}) => ({
-  role: "assistant", stopReason: "error", errorMessage, ...extra,
+  role: "assistant", stopReason: "error", errorMessage,
+  timestamp: 1, provider: "fixture", model: "fixture", ...extra,
 });
 
 function harness() {
   const handlers = new Map();
-  const timers = [];
   const calls = [];
   const notices = [];
-  const state = { session: "session-a", leaf: "error-a", idle: true, queued: false };
+  const state = { session: "session-a", idle: true, queued: false };
   const ctx = {
     sessionManager: {
       getSessionId: () => state.session,
-      getLeafId: () => state.leaf,
     },
     isIdle: () => state.idle,
     hasPendingMessages: () => state.queued,
-    setTimeout: callback => timers.push(callback),
     ui: { notify: (...args) => notices.push(args) },
     compact: async options => {
       calls.push(options);
@@ -30,20 +28,17 @@ function harness() {
   turnflow({ on: (name, handler) => handlers.set(name, handler) });
   return {
     state, ctx, calls, notices,
-    end: (...messages) => handlers.get("agent_end")({ messages }, ctx),
-    flush: async () => {
-      while (timers.length) await timers.shift()();
-    },
+    end: (...messages) => handlers.get("message_end")({ message: messages.at(-1) }, ctx),
+    flush: () => new Promise(resolve => setImmediate(resolve)),
   };
 }
 
 for (const text of [limit, '{"error":{"type":"invalid_request_error","param":"session_turn_limit_exceeded"}}']) {
   test(`exact turn-limit error compacts once: ${text.slice(0, 40)}`, async () => {
     const h = harness();
-    h.end(assistant(text));
-    assert.equal(h.calls.length, 0, "must leave the event dispatch before compacting");
+    assert.equal(h.end(assistant(text)), undefined, "never await compaction inside the event chain");
+    assert.equal(h.calls.length, 1, "must enter the host's foreground barrier synchronously");
     await h.flush();
-    assert.equal(h.calls.length, 1);
     assert.equal(h.calls[0].suppressContinuation, true);
     assert.equal(h.calls[0].mode, undefined, "preserve the user's compaction strategy");
     assert.deepEqual(h.notices, [["会话轮数达到上限，已自动压缩。", "info"]]);
@@ -120,27 +115,63 @@ test("failure is reported once, with no retry; a new error remains eligible", as
   await h.flush();
   assert.equal(attempts, 1);
   assert.deepEqual(h.notices, [["会话轮数上限自动压缩失败（不重试）：summary service unavailable", "error"]]);
-  h.state.leaf = "error-b";
-  h.end(assistant());
+  h.end(assistant(limit, { timestamp: 2 }));
   await h.flush();
   assert.equal(attempts, 2);
 });
 
-for (const change of [
-  { session: "session-b" }, { leaf: "new-user-input" }, { idle: false }, { queued: true },
-]) {
-  test(`does not interrupt a changed session: ${JSON.stringify(change)}`, async () => {
-    const h = harness();
-    h.end(assistant());
-    Object.assign(h.state, change);
-    await h.flush();
-    assert.equal(h.calls.length, 0);
-    Object.assign(h.state, { session: "session-b", leaf: "error-b", idle: true, queued: false });
-    h.end(assistant());
-    await h.flush();
-    assert.equal(h.calls.length, 1, "a skipped stale attempt must release the guard");
-  });
-}
+test("a live failed turn and queued input do not postpone compaction", async () => {
+  const h = harness();
+  h.state.idle = false;
+  h.state.queued = true;
+  h.end(assistant());
+  assert.equal(h.calls.length, 1, "claim the barrier before the old run can retry");
+  await h.flush();
+});
+
+test("slow compaction holds the guard until completion without blocking event dispatch", async () => {
+  const h = harness();
+  const gate = Promise.withResolvers();
+  const compact = h.ctx.compact;
+  h.ctx.compact = async options => {
+    await compact({ ...options, onComplete() {} });
+    await gate.promise;
+    options.onComplete({ summary: "summary" });
+  };
+  assert.equal(h.end(assistant()), undefined);
+  assert.equal(h.calls.length, 1);
+  await h.flush();
+  h.end(assistant(limit, { timestamp: 2 }));
+  assert.equal(h.calls.length, 1, "no second compaction while the summary is pending");
+  assert.equal(h.notices.length, 0, "never announce success before commit");
+  gate.resolve();
+  await h.flush();
+  assert.equal(h.notices[0][1], "info");
+  h.end(assistant(limit, { timestamp: 2 }));
+  await h.flush();
+  assert.equal(h.calls.length, 2, "a later independent error remains eligible");
+});
+
+test("synchronous compaction failure releases the guard but does not retry that error", async () => {
+  const h = harness();
+  h.ctx.compact = () => { throw new Error("Compaction already in progress"); };
+  h.end(assistant());
+  await h.flush();
+  h.end(assistant());
+  await h.flush();
+  assert.equal(h.notices.length, 1);
+  assert.equal(h.notices[0][1], "error");
+});
+
+test("a new session is not suppressed by the prior session's error identity", async () => {
+  const h = harness();
+  h.end(assistant());
+  await h.flush();
+  h.state.session = "session-b";
+  h.end(assistant());
+  await h.flush();
+  assert.equal(h.calls.length, 2);
+});
 
 test("extension instances do not share compaction guards", async () => {
   const first = harness();

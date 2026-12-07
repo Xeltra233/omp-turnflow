@@ -6,8 +6,8 @@ export default function turnflow(pi) {
   const attempted = new Set();
   let pending = false;
 
-  pi.on("agent_end", (event, ctx) => {
-    const message = event.messages.at(-1);
+  pi.on("message_end", (event, ctx) => {
+    const message = event.message;
     if (
       pending ||
       message?.role !== "assistant" ||
@@ -17,22 +17,15 @@ export default function turnflow(pi) {
     ) return;
 
     const sessionId = ctx.sessionManager.getSessionId();
-    const leafId = ctx.sessionManager.getLeafId();
-    const key = `${sessionId}:${leafId}`;
+    const key = `${sessionId}:${message.timestamp}:${message.provider}:${message.model}`;
     if (attempted.has(key)) return;
 
+    attempted.add(key);
     pending = true;
-    // compact() aborts/waits for the old run: let its event dispatch finish first.
-    ctx.setTimeout(async () => {
+    // Enter compact() now: it installs the foreground barrier and aborts old retries.
+    // Do not await/return its promise here: abort drains the event-maintenance chain.
+    void (async () => {
       try {
-        if (
-          ctx.sessionManager.getSessionId() !== sessionId ||
-          ctx.sessionManager.getLeafId() !== leafId ||
-          !ctx.isIdle() ||
-          ctx.hasPendingMessages()
-        ) return;
-
-        attempted.add(key);
         await ctx.compact({
           suppressContinuation: true,
           onComplete: () => ctx.ui.notify("会话轮数达到上限，已自动压缩。", "info"),
@@ -43,6 +36,6 @@ export default function turnflow(pi) {
       } finally {
         pending = false;
       }
-    }, 0);
+    })();
   });
 }
