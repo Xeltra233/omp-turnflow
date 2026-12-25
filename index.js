@@ -65,6 +65,10 @@ function isReply(message) {
   return message.role === "assistant" && message.stopReason !== "error" && message.stopReason !== "aborted";
 }
 
+function isAutoContinueMessage(message) {
+  return message?.role === "developer" && message.attribution === "agent" && message.synthetic === true;
+}
+
 // Only replace complete exchanges. An unpaired call could still be live in the tail.
 function checkpoint(messages, end, folded) {
   const output = [];
@@ -144,18 +148,41 @@ const presets = new Map([
   ["自定义轮数", "custom"],
 ]);
 
-async function choosePolicy(ui, title, provider, saved, overridden) {
+function providerOptions(ctx, defaults) {
+  const providers = new Set(defaults.keys());
+  for (const model of ctx.models?.list?.() ?? []) {
+    if (model?.provider) providers.add(model.provider);
+  }
+  if (!providers.size && ctx.model?.provider) providers.add(ctx.model.provider);
+  return [...providers].sort((a, b) => a.localeCompare(b)).map(provider => [
+    `${provider} · ${defaults.has(provider) ? `全局默认 ${describe(defaults.get(provider))}` : "未配置"}`,
+    provider,
+  ]);
+}
+
+async function chooseProvider(ui, ctx, defaults) {
+  const options = providerOptions(ctx, defaults);
+  if (!options.length) {
+    ui.notify("没有可选择的供应商；请用 /turnflow global <供应商ID> ... 指定。", "warning");
+    return;
+  }
+  const labels = options.map(([label]) => label);
+  const selected = await ui.select("选择要配置的供应商（只影响这一项，不自动跟随当前或回退模型）", labels);
+  return options.find(([label]) => label === selected)?.[1];
+}
+
+async function choosePolicy(ui, provider, saved, overridden) {
   const choices = new Map();
   if (overridden) choices.set("清除本会话覆盖", "reset");
   for (const [label, action] of presets) choices.set(`本会话 · ${label}`, action);
   choices.set("本会话 · 仅报错时压缩", "off");
-  choices.set(`设置全局默认 · ${saved ? describe(saved) : "未设置"}`, "global");
-  choices.set("查看所有全局默认", "list");
-  const action = choices.get(await ui.select(title, [...choices.keys()]));
+  choices.set(`保存为 ${provider} 的跨项目默认 · ${saved ? describe(saved) : "未设置"}`, "global");
+  choices.set("查看所有按供应商保存的全局默认", "list");
+  const action = choices.get(await ui.select(`${provider} · 选择策略（只对该供应商生效）`, [...choices.keys()]));
   if (action !== "global") return action;
   const options = new Map(presets);
   if (saved) options.set("移除全局默认", "off");
-  const policy = options.get(await ui.select(`${provider} · 全局默认`, [...options.keys()]));
+  const policy = options.get(await ui.select(`${provider} · 跨项目默认`, [...options.keys()]));
   if (policy) return `global ${policy}`;
 }
 
@@ -225,21 +252,24 @@ function registerGuard(pi) {
   });
 
   pi.registerCommand("turnflow", {
-    description: "轮数保护：全局默认、会话覆盖与状态",
+    description: "轮数保护（按供应商）：全局默认、会话覆盖与状态",
     async handler(args, ctx) {
       const provider = ctx.model?.provider;
       let action = args.trim();
-      if (!action && provider && ctx.mode === "tui") {
-        action = await choosePolicy(ctx.ui, status(provider), provider, defaults.get(provider), overrides.has(provider));
+      let target;
+      if (!action && ctx.mode === "tui") {
+        target = await chooseProvider(ctx.ui, ctx, defaults);
+        if (!target) return;
+        action = await choosePolicy(ctx.ui, target, defaults.get(target), overrides.has(target));
         if (!action) return;
       }
       if (action === "list") {
         const rows = Array.from(defaults, ([id, window]) => `${id} · ${describe(window)}`);
-        return ctx.ui.notify(rows.length ? `全局默认\n${rows.join("\n")}` : "未设置全局默认。", "info");
+        return ctx.ui.notify(rows.length ? `全局默认（按供应商）\n${rows.join("\n")}` : "未设置全局默认。", "info");
       }
       const global = /^global(?:\s+(\S+))?\s+(on|light|off|custom|\d+\s+\d+)$/.exec(action);
-      const target = global?.[1] ?? provider;
-      if (!target) return ctx.ui.notify("请先选择模型或指定供应商 ID。", "warning");
+      target ??= global?.[1] ?? provider;
+      if (!target) return ctx.ui.notify("请先选择供应商，或指定供应商 ID。", "warning");
       if (!action || action === "status") return ctx.ui.notify(status(target), "info");
       if (action === "reset") {
         overrides.delete(target);
@@ -248,7 +278,7 @@ function registerGuard(pi) {
       }
       if (global) action = global[2];
       if (action === "custom" && ctx.mode === "tui") {
-        const input = await ctx.ui.input(`${target} · ${global ? "全局默认" : "本会话"} · 上限和保留轮数`, "85 30");
+        const input = await ctx.ui.input(`${target} · ${global ? "跨项目默认" : "本会话"} · 上限和保留轮数`, "85 30");
         if (input === undefined) return;
         action = input.trim();
         if (!/^\d+\s+\d+$/.test(action)) return ctx.ui.notify("请输入两个正整数，例如 85 30。", "warning");
@@ -265,7 +295,7 @@ function registerGuard(pi) {
           return ctx.ui.notify(`turnflow.json 保存失败（${reason}），原配置未改动。`, "error");
         }
         last.clear();
-        const change = next ? `已保存 ${target} 全局默认：${describe(next)}` : `已移除 ${target} 全局默认`;
+        const change = next ? `已保存 ${target} 的跨项目默认：${describe(next)}` : `已移除 ${target} 的跨项目默认`;
         const effective = overrides.has(target) || startup?.provider === target ? `\n当前生效：${status(target)}` : "";
         return ctx.ui.notify(change + effective, "info");
       }
@@ -281,30 +311,63 @@ export default function turnflow(pi) {
   registerGuard(pi);
   const attempted = new Set();
   let pending = false;
+  let awaitingContinuation = false;
+  let continued = false;
+  let activeSession;
 
   pi.on("message_end", (event, ctx) => {
     const message = event.message;
+    const sessionId = ctx.sessionManager.getSessionId();
+    if (sessionId !== activeSession) {
+      activeSession = sessionId;
+      awaitingContinuation = false;
+      continued = false;
+    }
+    if (isAutoContinueMessage(message) && awaitingContinuation) {
+      awaitingContinuation = false;
+      continued = true;
+      return;
+    }
     if (
-      pending ||
       message?.role !== "assistant" ||
       message.stopReason !== "error" ||
       typeof message.errorMessage !== "string" ||
       !TURN_LIMIT_PARAM.test(message.errorMessage)
-    ) return;
+    ) {
+      // A completed turn or the user's own input ends the auto-continue chain.
+      if (message?.role === "assistant" || message?.role === "user") {
+        awaitingContinuation = false;
+        continued = false;
+      }
+      return;
+    }
+    if (pending) return;
 
-    const sessionId = ctx.sessionManager.getSessionId();
     const key = `${sessionId}:${message.timestamp}:${message.provider}:${message.model}`;
     if (attempted.has(key)) return;
+
+    if (continued) {
+      // OMP auto-continued once after our compaction and still hit the limit:
+      // stop instead of compacting in a loop.
+      attempted.add(key);
+      continued = false;
+      ctx.ui.notify("压缩后再次遇到会话轮数上限，已停止自动压缩；请切换供应商或新建会话。", "warning");
+      return;
+    }
 
     attempted.add(key);
     pending = true;
     // Enter compact() now: it installs the foreground barrier and aborts old retries.
     // Do not await/return its promise here: abort drains the event-maintenance chain.
+    // Let OMP schedule its one built-in continuation after a successful foreground compact.
     void (async () => {
       try {
         await ctx.compact({
-          suppressContinuation: true,
-          onComplete: () => ctx.ui.notify("会话轮数达到上限，已自动压缩。", "info"),
+          suppressContinuation: false,
+          onComplete: () => {
+            awaitingContinuation = true;
+            ctx.ui.notify("会话轮数达到上限，已自动压缩。", "info");
+          },
         });
       } catch (error) {
         const reason = error instanceof Error ? error.message : String(error);

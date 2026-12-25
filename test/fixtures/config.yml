@@ -2,7 +2,7 @@ compaction:
   enabled: false
   methodOrder: [soft]
   keepRecentTokens: 128
-  autoContinue: false
+  autoContinue: true
 retry:
   enabled: false
   baseDelayMs: 10

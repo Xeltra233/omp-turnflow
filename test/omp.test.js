@@ -123,6 +123,7 @@ for (const trigger of ["trigger-limit", "trigger-limit-retryable"]) {
     await command("set_auto_retry", { enabled: true });
     const start = await prompt(trigger);
     const compacted = await waitFor(f => f.type === "manual_compaction_end", start);
+    const compactedAt = frames.indexOf(compacted);
     assert.equal(compacted.aborted, false, JSON.stringify(compacted));
     assert.equal(compacted.errorMessage, undefined, JSON.stringify(compacted));
     const { response } = await command("get_entries");
@@ -131,14 +132,13 @@ for (const trigger of ["trigger-limit", "trigger-limit-retryable"]) {
     assert.equal(compactions.length, 1);
     assert.match(compactions[0].summary, /TURNFLOW_TEST_SUMMARY/);
     assert.ok(compactions[0].firstKeptEntryId);
-    assert.equal(frames.filter(f => f.type === "agent_start").length, 5, "no automatic continuation");
-    assert.equal(frames.slice(start).filter(f => f.type === "agent_start").length, 1,
+    assert.equal(frames.slice(start, compactedAt + 1).filter(f => f.type === "agent_start").length, 1,
       "the rejected request must not be retried before or during slow compaction");
 
-    const resumed = await prompt("continue-manually");
-    assert.ok(frames.slice(resumed).some(f => f.type === "message_end" &&
-      f.message?.content?.some(b => b.type === "text" && b.text === "AFTER_COMPACTION")),
-      "the real provider call must see the persisted summary");
+    await waitFor(f => f.type === "message_end" && f.message?.role === "assistant" &&
+      f.message?.content?.some(b => b.type === "text" && b.text === "TURNFLOW_TEST_SUMMARY: Preserve the established task; the last request reached its session turn limit."),
+      start);
+    assert.equal(frames.filter(f => f.type === "agent_start").length, 6, "compaction should auto-continue once");
     assert.equal(frames.filter(f => f.type === "manual_compaction_start").length, 1);
     const network = await prompt("retry-network-once");
     assert.ok(frames.slice(network).some(f => f.type === "auto_retry_start"),

@@ -23,6 +23,10 @@ function harness(flag, dir = join(sandbox, "unconfigured")) {
   const state = { session: "session-a", idle: true, queued: false };
   const ctx = {
     mode: "rpc", model: { provider: "fixture" },
+    models: {
+      list: () => [{ provider: "fixture" }, { provider: "pirten" }, { provider: "xingchi" }],
+      current: () => ctx.model,
+    },
     sessionManager: {
       getSessionId: () => state.session,
     },
@@ -59,7 +63,7 @@ for (const text of [limit, '{"error":{"type":"invalid_request_error","param":"se
     assert.equal(h.end(assistant(text)), undefined, "never await compaction inside the event chain");
     assert.equal(h.calls.length, 1, "must enter the host's foreground barrier synchronously");
     await h.flush();
-    assert.equal(h.calls[0].suppressContinuation, true);
+    assert.equal(h.calls[0].suppressContinuation, false);
     assert.equal(h.calls[0].mode, undefined, "preserve the user's compaction strategy");
     assert.deepEqual(h.notices, [["会话轮数达到上限，已自动压缩。", "info"]]);
   });
@@ -167,6 +171,7 @@ test("slow compaction holds the guard until completion without blocking event di
   gate.resolve();
   await h.flush();
   assert.equal(h.notices[0][1], "info");
+  h.end({ role: "assistant", stopReason: "stop", content: [{ type: "text", text: "continued" }] });
   h.end(assistant(limit, { timestamp: 2 }));
   await h.flush();
   assert.equal(h.calls.length, 2, "a later independent error remains eligible");
@@ -319,14 +324,21 @@ test("TUI choices, cancel, invalid input and non-interactive status reflect the 
   await h.configure();
   assert.match(h.notices.at(-1)[0], /仅报错/);
   h.ctx.mode = "tui";
-  h.ctx.ui.select = async (_, choices) => choices.find(c => c.includes("轻量"));
-  await h.configure();
+  const choose = async label => {
+    h.ctx.ui.select = async (title, choices) => title.startsWith("选择要配置")
+      ? choices.find(c => c.startsWith("fixture ·"))
+      : choices.find(c => c.includes(label));
+    await h.configure();
+  };
+  await choose("轻量");
   assert.equal(responses(h.request(input)).length, 18);
   await h.configure("status");
   assert.match(h.notices.at(-1)[0], /90 → 18/);
   h.ctx.ui.select = async () => undefined;
   await h.configure();
-  h.ctx.ui.select = async (_, choices) => choices.find(c => c.includes("自定义"));
+  h.ctx.ui.select = async (title, choices) => title.startsWith("选择要配置")
+    ? choices.find(c => c.startsWith("fixture ·"))
+    : choices.find(c => c.includes("自定义"));
   h.ctx.ui.input = async () => undefined;
   await h.configure();
   for (const value of ["-1 2", "4 4", "4 3.5", "4 1 2", "9007199254740992 3"]) {
@@ -335,19 +347,31 @@ test("TUI choices, cancel, invalid input and non-interactive status reflect the 
   }
   assert.equal(responses(h.request(input)).length, 18);
   h.ctx.ui.input = async () => "4 2";
-  await h.configure();
+  await choose("自定义");
   assert.equal(responses(h.request(input)).length, 3);
   h.emit("session_compact");
   await h.configure("status");
   assert.doesNotMatch(h.notices.at(-1)[0], /最近上下文/);
-  h.ctx.ui.select = async (_, choices) => choices.find(c => c.includes("仅报错"));
-  await h.configure();
+  await choose("仅报错");
   assert.equal(h.request(input), input);
 });
 
+test("TUI targets a manually selected provider when the session later falls back", async () => {
+ const h = harness();
+ h.ctx.mode = "tui";
+ h.ctx.ui.select = async (title, choices) => title.startsWith("选择要配置")
+   ? choices.find(c => c.startsWith("xingchi ·"))
+   : choices.find(c => c.includes("锚点"));
+ await h.configure();
+ const input = history(86);
+ assert.equal(h.request(input), input, "selecting xingchi must not configure the current fixture provider");
+ h.ctx.model.provider = "xingchi";
+ assert.notEqual(h.request(input), input, "the selected fallback provider must use its session policy");
+});
+
 test("provider defaults survive restart, match exact IDs across models, and stay in one profile", async () => {
-  const dir = profile();
-  const first = harness(undefined, dir);
+ const dir = profile();
+ const first = harness(undefined, dir);
   const input = history(86);
   await first.configure("global pirten 85 40");
   await first.configure("global xingchi on");
@@ -425,7 +449,12 @@ test("TUI only persists explicit global selections and cancellation leaves the p
   const h = harness(undefined, dir);
   h.ctx.mode = "tui";
   const choose = (...labels) => {
-    h.ctx.ui.select = async (_, options) => {
+    h.ctx.ui.select = async (title, options) => {
+      if (title.startsWith("选择要配置")) {
+        const provider = options.find(c => c.startsWith("fixture ·"));
+        assert.ok(provider, "missing provider option");
+        return provider;
+      }
       const label = labels.shift();
       if (!label) return;
       const option = options.find(c => c.includes(label));
@@ -434,20 +463,20 @@ test("TUI only persists explicit global selections and cancellation leaves the p
     };
     return h.configure();
   };
-  await choose("设置全局默认");
+  await choose("跨项目默认");
   h.ctx.ui.input = async () => undefined;
-  await choose("设置全局默认", "自定义");
+  await choose("跨项目默认", "自定义");
   h.ctx.ui.input = async () => "off";
-  await choose("设置全局默认", "自定义");
+  await choose("跨项目默认", "自定义");
   assert.equal(h.notices.at(-1)[1], "warning");
   await choose("本会话 · 锚点");
   await choose("清除本会话覆盖");
   assert.equal(existsSync(join(dir, "turnflow.json")), false);
   h.ctx.ui.input = async () => "4 2";
-  await choose("设置全局默认", "自定义");
+  await choose("跨项目默认", "自定义");
   const input = history(5);
   assert.equal(responses(harness(undefined, dir).request(input)).length, 4);
-  await choose("设置全局默认", "移除全局默认");
+  await choose("跨项目默认", "移除全局默认");
   assert.equal(harness(undefined, dir).request(input), input);
 });
 
@@ -495,6 +524,31 @@ test("even with proactive folding a real limit error still claims foreground com
   h.request(history(6));
   h.end(assistant());
   assert.equal(h.calls.length, 1);
-  assert.equal(h.calls[0].suppressContinuation, true);
+  assert.equal(h.calls[0].suppressContinuation, false, "let omp schedule its built-in continuation");
   await h.flush();
+});
+
+test("a manual retry remains eligible when OMP does not auto-continue", async () => {
+  const h = harness();
+  h.end(assistant());
+  await h.flush();
+  assert.equal(h.calls.length, 1);
+  h.end(assistant(limit, { timestamp: 2 }));
+  await h.flush();
+  assert.equal(h.calls.length, 2, "F5 must be allowed to compact again without a continuation message");
+});
+
+test("a limit error on the auto-continued turn stops instead of compacting forever", async () => {
+  const h = harness();
+  h.end(assistant());
+  await h.flush();
+  assert.equal(h.calls.length, 1);
+  h.end({ role: "developer", attribution: "agent", synthetic: true, content: "Resume" });
+  h.end(assistant(limit, { timestamp: 2 }));
+  await h.flush();
+  assert.equal(h.calls.length, 1, "must not compact again automatically");
+  assert.equal(h.notices.at(-1)[1], "warning");
+  h.end(assistant(limit, { timestamp: 3 }));
+  await h.flush();
+  assert.equal(h.calls.length, 2, "a later explicit error remains eligible");
 });
