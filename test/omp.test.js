@@ -9,7 +9,7 @@ import { fileURLToPath } from "node:url";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 
-async function runOmp(flags, scenario) {
+async function runOmp(flags, scenario, agentDir) {
   const temporary = await mkdtemp(join(tmpdir(), "omp-turnflow-"));
   const workspace = join(temporary, "workspace");
   await mkdir(workspace);
@@ -20,7 +20,7 @@ async function runOmp(flags, scenario) {
   }
   Object.assign(env, {
     PI_CONFIG_DIR: join(temporary, "config"),
-    PI_CODING_AGENT_DIR: join(temporary, "config", "agent"),
+    PI_CODING_AGENT_DIR: agentDir ?? join(temporary, "config", "agent"),
     OMP_PROFILE: "default",
     PI_NO_TITLE: "1",
     NO_COLOR: "1",
@@ -169,6 +169,25 @@ test("real omp folds only the outbound request and keeps the full local branch",
     assert.equal(entries.some(e => e.type === "compaction"), false);
     assert.equal(frames.filter(f => f.type === "agent_start").length, 6);
   }));
+
+test("real omp reads the same provider default in two separate workspaces", { timeout: 30000 }, async t => {
+  const agentDir = await mkdtemp(join(tmpdir(), "turnflow-profile-"));
+  t.after(() => rm(agentDir, { recursive: true, force: true }));
+  await writeFile(join(agentDir, "turnflow.json"), JSON.stringify({ "turnflow-test": { max: 4, keep: 2 } }));
+  const workspaces = new Set();
+  for (let i = 0; i < 2; i++) {
+    await runOmp([], async ({ workspace, frames, prompt }) => {
+      workspaces.add(workspace);
+      for (let n = 1; n <= 5; n++) await prompt(`step-${n}`);
+      const start = await prompt("inspect-history");
+      const answer = frames.slice(start).find(f => f.type === "message_end" && f.message.role === "assistant");
+      const { replies } = JSON.parse(answer.message.content[0].text);
+      assert.match(replies[0], /前 2 轮/);
+      assert.deepEqual(replies.slice(1), ["done-3", "done-4", "done-5"]);
+    }, agentDir);
+  }
+  assert.equal(workspaces.size, 2);
+});
 
 test("real omp can continue from a tool across the folding boundary", { timeout: 30000 }, () =>
   runOmp(["--turnflow", "turnflow-test:4:2"], async ({ frames, prompt, workspace }) => {

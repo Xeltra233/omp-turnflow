@@ -1,15 +1,64 @@
+import { closeSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+
 // Match the error parameter, never prose that merely mentions the limit.
 const TURN_LIMIT_PARAM = /(?:^|[\s(])param=session_turn_limit_exceeded(?=$|[\s)])|"param"\s*:\s*"session_turn_limit_exceeded"/;
 
 const CHECKPOINT = { max: 85, keep: 30 };
 const LIGHT = { max: 85, keep: 12 };
 
+function validWindow(max, keep) {
+  return Number.isSafeInteger(max) && Number.isSafeInteger(keep) && keep > 0 && keep < max;
+}
+
 function parseWindow(value) {
+  if (value === "on") return CHECKPOINT;
+  if (value === "light") return LIGHT;
   const match = /^([1-9]\d*)\s+([1-9]\d*)$/.exec(value);
   if (!match) return;
   const max = Number(match[1]);
   const keep = Number(match[2]);
-  if (Number.isSafeInteger(max) && keep < max) return { max, keep };
+  if (validWindow(max, keep)) return { max, keep };
+}
+
+function readDefaults(file) {
+  let text;
+  try {
+    text = readFileSync(file, "utf8");
+  } catch (error) {
+    if (error.code === "ENOENT") return new Map();
+    throw error;
+  }
+  const data = JSON.parse(text);
+  if (!data || typeof data !== "object" || Array.isArray(data)) throw new SyntaxError();
+  const defaults = new Map(Object.entries(data));
+  for (const [id, value] of defaults) {
+    if (!id || !validWindow(value?.max, value?.keep)) throw new SyntaxError();
+  }
+  return defaults;
+}
+
+// The exclusive staging file also serializes read-modify-write across OMP processes.
+function saveDefault(file, provider, window) {
+  mkdirSync(dirname(file), { recursive: true });
+  const temp = `${file}.tmp`;
+  const fd = openSync(temp, "wx", 0o600);
+  try {
+    let defaults;
+    try {
+      defaults = readDefaults(file);
+      if (window) defaults.set(provider, window);
+      else defaults.delete(provider);
+      writeFileSync(fd, JSON.stringify(Object.fromEntries(defaults), null, 2) + "\n");
+    } finally {
+      closeSync(fd);
+    }
+    renameSync(temp, file);
+    return defaults;
+  } catch (error) {
+    rmSync(temp, { force: true });
+    throw error;
+  }
 }
 
 function isReply(message) {
@@ -85,37 +134,78 @@ function fold(messages, { max, keep }) {
   return { total, folded, messages: checkpoint(messages, end, folded) };
 }
 
-const choices = new Map([
-  [`锚点折叠 · 上限 ${CHECKPOINT.max}，保留至少 ${CHECKPOINT.keep} 轮`, "on"],
-  [`轻量交接 · 上限 ${LIGHT.max}，保留至少 ${LIGHT.keep} 轮`, "light"],
+function describe(window) {
+  return window ? `上限 ${window.max} · 保留 ${window.keep}` : "仅报错时压缩";
+}
+
+const presets = new Map([
+  [`锚点折叠 · ${describe(CHECKPOINT)}`, "on"],
+  [`轻量交接 · ${describe(LIGHT)}`, "light"],
   ["自定义轮数", "custom"],
-  ["仅报错时压缩", "off"],
 ]);
+
+async function choosePolicy(ui, title, provider, saved, overridden) {
+  const choices = new Map();
+  if (overridden) choices.set("清除本会话覆盖", "reset");
+  for (const [label, action] of presets) choices.set(`本会话 · ${label}`, action);
+  choices.set("本会话 · 仅报错时压缩", "off");
+  choices.set(`设置全局默认 · ${saved ? describe(saved) : "未设置"}`, "global");
+  choices.set("查看所有全局默认", "list");
+  const action = choices.get(await ui.select(title, [...choices.keys()]));
+  if (action !== "global") return action;
+  const options = new Map(presets);
+  if (saved) options.set("移除全局默认", "off");
+  const policy = options.get(await ui.select(`${provider} · 全局默认`, [...options.keys()]));
+  if (policy) return `global ${policy}`;
+}
 
 function registerGuard(pi) {
   pi.registerFlag("turnflow", {
     type: "string", description: "为指定供应商开启请求折叠：provider 或 provider:上限:保留轮数",
   });
+  const file = join(pi.pi.getAgentDir(), "turnflow.json");
+  let defaults = new Map();
   let startup;
-  const settings = new Map();
+  const overrides = new Map();
   const last = new Map();
+
   function current(provider) {
-    if (settings.has(provider)) return settings.get(provider);
+    // An explicit session 'off' must mask both the flag and the saved default.
+    if (overrides.has(provider)) return overrides.get(provider);
     if (startup && provider === startup.provider) return startup.window;
+    return defaults.get(provider);
   }
 
-  pi.on("session_start", (_, ctx) => {
+  function status(provider) {
+    const source = overrides.has(provider) ? "本会话" : startup?.provider === provider ? "启动参数"
+      : defaults.has(provider) ? "全局默认" : "未配置";
+    const stats = last.get(provider);
+    const recent = stats ? ` · 最近上下文 ${stats.total} → ${stats.skipped ? "未折叠" : stats.sent + " 轮"}` : "";
+    return `${provider} · ${source} · ${describe(current(provider))}${recent}`;
+  }
+
+  function loadSession(_, ctx) {
+    overrides.clear();
+    last.clear();
+    try {
+      defaults = readDefaults(file);
+    } catch (error) {
+      defaults.clear();
+      const reason = error instanceof SyntaxError ? "格式错误" : error.code;
+      ctx.ui.notify(`turnflow.json 读取失败（${reason}），未应用全局默认。`, "warning");
+    }
+  }
+
+  pi.on("session_start", (event, ctx) => {
+    loadSession(event, ctx);
     const flag = pi.getFlag("turnflow");
     if (!flag) return;
     const [provider, ...args] = flag.split(":");
     const window = args.length === 0 ? CHECKPOINT : args.length === 2 && parseWindow(args.join(" "));
     if (provider && window) startup = { provider, window };
-    else ctx.ui.notify("--turnflow 格式错误，未开启折叠。示例：--turnflow magpie:85:30", "warning");
+    else ctx.ui.notify("--turnflow 格式错误，已忽略启动参数。示例：--turnflow magpie:85:30", "warning");
   });
-  pi.on("session_switch", () => {
-    settings.clear();
-    last.clear();
-  });
+  pi.on("session_switch", loadSession);
   const clearStats = () => last.clear();
   pi.on("session_clear", clearStats);
   pi.on("session_compact", clearStats);
@@ -135,36 +225,53 @@ function registerGuard(pi) {
   });
 
   pi.registerCommand("turnflow", {
-    description: "查看或调整当前供应商的轮数保护：on | light | off | 上限 保留轮数 | status",
+    description: "轮数保护：全局默认、会话覆盖与状态",
     async handler(args, ctx) {
       const provider = ctx.model?.provider;
-      if (!provider) return ctx.ui.notify("请先选择模型。", "warning");
-      const window = current(provider);
-      const stats = last.get(provider);
-      const mode = window ? `上限 ${window.max} · 保留 ${window.keep}` : "仅报错时压缩";
-      const recent = stats ? ` · 最近上下文 ${stats.total} → ${stats.skipped ? "未折叠" : stats.sent + " 轮"}` : "";
-      const title = `${provider} · ${mode}${recent}`;
       let action = args.trim();
-      if (!action && ctx.mode === "tui") {
-        action = choices.get(await ctx.ui.select(title, [...choices.keys()]));
+      if (!action && provider && ctx.mode === "tui") {
+        action = await choosePolicy(ctx.ui, status(provider), provider, defaults.get(provider), overrides.has(provider));
         if (!action) return;
       }
-      if (!action || action === "status") return ctx.ui.notify(title, "info");
-      let next;
-      if (action === "on") next = CHECKPOINT;
-      else if (action === "light") next = LIGHT;
-      else if (action === "custom" && ctx.mode === "tui") {
-        const input = await ctx.ui.input("上限和保留轮数，用空格分隔", "85 30");
-        if (input === undefined) return;
-        next = parseWindow(input.trim());
-      } else next = parseWindow(action);
-      if (!next && action !== "off") {
-        return ctx.ui.notify("请输入 on、light、off、status 或两个正整数（上限大于保留轮数）。", "warning");
+      if (action === "list") {
+        const rows = Array.from(defaults, ([id, window]) => `${id} · ${describe(window)}`);
+        return ctx.ui.notify(rows.length ? `全局默认\n${rows.join("\n")}` : "未设置全局默认。", "info");
       }
-      settings.set(provider, next);
-      last.delete(provider);
-      ctx.ui.notify(next ? `${provider} · 本会话上限 ${next.max}，保留至少 ${next.keep} 轮。`
-        : `${provider} · 本会话仅报错时压缩。`, "info");
+      const global = /^global(?:\s+(\S+))?\s+(on|light|off|custom|\d+\s+\d+)$/.exec(action);
+      const target = global?.[1] ?? provider;
+      if (!target) return ctx.ui.notify("请先选择模型或指定供应商 ID。", "warning");
+      if (!action || action === "status") return ctx.ui.notify(status(target), "info");
+      if (action === "reset") {
+        overrides.delete(target);
+        last.delete(target);
+        return ctx.ui.notify(status(target), "info");
+      }
+      if (global) action = global[2];
+      if (action === "custom" && ctx.mode === "tui") {
+        const input = await ctx.ui.input(`${target} · ${global ? "全局默认" : "本会话"} · 上限和保留轮数`, "85 30");
+        if (input === undefined) return;
+        action = input.trim();
+        if (!/^\d+\s+\d+$/.test(action)) return ctx.ui.notify("请输入两个正整数，例如 85 30。", "warning");
+      }
+      const next = parseWindow(action);
+      if (!next && action !== "off") {
+        return ctx.ui.notify("用法：/turnflow [global [供应商ID]] on | light | off | 上限 保留轮数（上限更大）", "warning");
+      }
+      if (global) {
+        try {
+          defaults = saveDefault(file, target, next);
+        } catch (error) {
+          const reason = error instanceof SyntaxError ? "格式错误" : error.code === "EEXIST" ? "写入冲突" : error.code;
+          return ctx.ui.notify(`turnflow.json 保存失败（${reason}），原配置未改动。`, "error");
+        }
+        last.clear();
+        const change = next ? `已保存 ${target} 全局默认：${describe(next)}` : `已移除 ${target} 全局默认`;
+        const effective = overrides.has(target) || startup?.provider === target ? `\n当前生效：${status(target)}` : "";
+        return ctx.ui.notify(change + effective, "info");
+      }
+      overrides.set(target, next);
+      last.delete(target);
+      ctx.ui.notify(status(target), "info");
     },
   });
 }

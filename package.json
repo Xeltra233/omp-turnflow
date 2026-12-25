@@ -1,6 +1,6 @@
 {
   "name": "omp-turnflow",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Guard omp against session turn limits with opt-in request checkpoints and exact-error compaction.",
   "type": "module",
   "files": ["index.js", "README.md"],

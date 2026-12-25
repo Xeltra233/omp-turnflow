@@ -1,5 +1,8 @@
 import assert from "node:assert/strict";
-import test from "node:test";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test, { after } from "node:test";
 import turnflow from "../index.js";
 
 const limit = "400 当前会话模型已回复 105 轮，达到上限。This conversation has reached 105 model\n turns. (type=invalid_request_error param=session_turn_limit_exceeded)\n raw-http-request=C:\\logs\\request.json";
@@ -8,7 +11,11 @@ const assistant = (errorMessage = limit, extra = {}) => ({
   timestamp: 1, provider: "fixture", model: "fixture", ...extra,
 });
 
-function harness(flag) {
+const sandbox = mkdtempSync(join(tmpdir(), "turnflow-settings-"));
+after(() => rmSync(sandbox, { recursive: true, force: true }));
+const profile = () => mkdtempSync(join(sandbox, "agent-"));
+
+function harness(flag, dir = join(sandbox, "unconfigured")) {
   const handlers = new Map();
   const commands = new Map();
   const calls = [];
@@ -29,6 +36,7 @@ function harness(flag) {
   };
   const flags = new Map();
   turnflow({
+    pi: { getAgentDir: () => dir },
     on: (name, handler) => handlers.set(name, handler),
     registerCommand: (name, command) => commands.set(name, command),
     registerFlag: (name, options) => flags.set(name, options),
@@ -331,10 +339,155 @@ test("TUI choices, cancel, invalid input and non-interactive status reflect the 
   assert.equal(responses(h.request(input)).length, 3);
   h.emit("session_compact");
   await h.configure("status");
-  assert.doesNotMatch(h.notices.at(-1)[0], /上次/);
+  assert.doesNotMatch(h.notices.at(-1)[0], /最近上下文/);
   h.ctx.ui.select = async (_, choices) => choices.find(c => c.includes("仅报错"));
   await h.configure();
   assert.equal(h.request(input), input);
+});
+
+test("provider defaults survive restart, match exact IDs across models, and stay in one profile", async () => {
+  const dir = profile();
+  const first = harness(undefined, dir);
+  const input = history(86);
+  await first.configure("global pirten 85 40");
+  await first.configure("global xingchi on");
+  await first.configure("list");
+  assert.match(first.notices.at(-1)[0], /pirten.*40[\s\S]*xingchi.*30/);
+  assert.equal(first.request(input), input);
+  const next = harness(undefined, dir);
+  for (const model of ["small", "large"]) {
+    next.ctx.model = { provider: "pirten", id: model };
+    assert.deepEqual(responses(next.request(input)).slice(1), responses(input).slice(-41));
+  }
+  for (const provider of ["Pirten", "pirten-other", "xingchi2", "other"]) {
+    next.ctx.model = { provider, id: "pirten" };
+    assert.equal(next.request(input), input);
+  }
+  next.ctx.model.provider = "xingchi";
+  assert.deepEqual(responses(next.request(input)).slice(1), responses(input).slice(-31));
+  const isolated = harness(undefined, profile());
+  isolated.ctx.model.provider = "pirten";
+  assert.equal(isolated.request(input), input);
+  await next.configure("global off");
+  const afterRemoval = harness(undefined, dir);
+  afterRemoval.ctx.model.provider = "xingchi";
+  assert.equal(afterRemoval.request(input), input);
+  afterRemoval.ctx.model.provider = "pirten";
+  assert.equal(responses(afterRemoval.request(input)).length, 42);
+});
+
+test("explicit session off and reset respect flag > saved policy, without persisting overrides", async () => {
+  const dir = profile();
+  const h = harness("fixture:5:2", dir);
+  const input = history(5);
+  await h.configure("global 4 2");
+  assert.match(h.notices.at(-1)[0], /当前生效：.*启动参数/);
+  assert.equal(h.request(input), input);
+  await h.configure("3 1");
+  assert.equal(responses(h.request(input)).length, 2);
+  await h.configure("reset");
+  assert.equal(h.request(input), input);
+  const next = harness(undefined, dir);
+  assert.equal(responses(next.request(input)).length, 4);
+  await next.configure("off");
+  assert.equal(next.request(input), input);
+  await next.configure("global 3 1");
+  assert.match(next.notices.at(-1)[0], /当前生效：.*本会话.*仅报错/);
+  assert.equal(next.request(input), input);
+  await next.configure("reset");
+  assert.match(next.notices.at(-1)[0], /全局默认.*上限 3/);
+  assert.equal(responses(next.request(input)).length, 2);
+  await next.configure("off");
+  next.emit("session_switch");
+  assert.equal(responses(next.request(input)).length, 2);
+  assert.equal(responses(harness(undefined, dir).request(input)).length, 2);
+});
+
+test("two open instances merge other providers and pick up external settings on session switch", async () => {
+  const dir = profile();
+  const a = harness(undefined, dir);
+  const b = harness(undefined, dir);
+  const input = history(5);
+  await a.configure("global 4 2");
+  await b.configure("global __proto__ 3 1");
+  assert.equal(responses(b.request(input)).length, 4);
+  a.ctx.model.provider = "__proto__";
+  a.emit("session_switch");
+  assert.equal(responses(a.request(input)).length, 2);
+  await b.configure("global off");
+  a.ctx.model.provider = "fixture";
+  a.emit("session_switch");
+  assert.equal(a.request(input), input);
+});
+
+test("TUI only persists explicit global selections and cancellation leaves the profile untouched", async () => {
+  const dir = profile();
+  const h = harness(undefined, dir);
+  h.ctx.mode = "tui";
+  const choose = (...labels) => {
+    h.ctx.ui.select = async (_, options) => {
+      const label = labels.shift();
+      if (!label) return;
+      const option = options.find(c => c.includes(label));
+      assert.ok(option, `missing option: ${label}`);
+      return option;
+    };
+    return h.configure();
+  };
+  await choose("设置全局默认");
+  h.ctx.ui.input = async () => undefined;
+  await choose("设置全局默认", "自定义");
+  h.ctx.ui.input = async () => "off";
+  await choose("设置全局默认", "自定义");
+  assert.equal(h.notices.at(-1)[1], "warning");
+  await choose("本会话 · 锚点");
+  await choose("清除本会话覆盖");
+  assert.equal(existsSync(join(dir, "turnflow.json")), false);
+  h.ctx.ui.input = async () => "4 2";
+  await choose("设置全局默认", "自定义");
+  const input = history(5);
+  assert.equal(responses(harness(undefined, dir).request(input)).length, 4);
+  await choose("设置全局默认", "移除全局默认");
+  assert.equal(harness(undefined, dir).request(input), input);
+});
+
+test("invalid settings never replace existing files or prevent scoped error compaction", async () => {
+  for (const text of ["{", "null", "[]", '{"fixture":{"max":4,"keep":4}}', '{"fixture":{"max":"4","keep":1}}']) {
+    const dir = profile();
+    const file = join(dir, "turnflow.json");
+    writeFileSync(file, text);
+    const h = harness(undefined, dir);
+    const input = history(5);
+    assert.equal(h.notices[0][1], "warning");
+    assert.equal(h.request(input), input);
+    await h.configure("global 4 2");
+    assert.equal(h.notices.at(-1)[1], "error");
+    assert.equal(readFileSync(file, "utf8"), text);
+    assert.equal(existsSync(`${file}.tmp`), false);
+    await h.configure("4 2");
+    assert.equal(responses(h.request(input)).length, 4);
+    h.end(assistant());
+    assert.equal(h.calls.length, 1);
+    await h.flush();
+  }
+});
+
+test("invalid global commands and a concurrent writer cannot change the active or saved window", async () => {
+  const dir = profile();
+  const h = harness(undefined, dir);
+  const file = join(dir, "turnflow.json");
+  await h.configure("global 4 2");
+  const original = readFileSync(file, "utf8");
+  for (const cmd of ["global 4 0", "global 4 5", "global 2", "global other 4 4", "global 1.2 1"]) {
+    await h.configure(cmd);
+    assert.equal(h.notices.at(-1)[1], "warning");
+  }
+  writeFileSync(`${file}.tmp`, "another writer");
+  await h.configure("global off");
+  assert.equal(h.notices.at(-1)[1], "error");
+  assert.equal(readFileSync(`${file}.tmp`, "utf8"), "another writer");
+  assert.equal(readFileSync(file, "utf8"), original);
+  assert.equal(responses(h.request(history(5))).length, 4);
 });
 
 test("even with proactive folding a real limit error still claims foreground compaction immediately", async () => {
