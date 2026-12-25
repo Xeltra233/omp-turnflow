@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { mkdtemp, mkdir, rm } from "node:fs/promises";
+import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
@@ -9,8 +9,7 @@ import { fileURLToPath } from "node:url";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 
-for (const trigger of ["trigger-limit", "trigger-limit-retryable"]) {
-test(`real omp serializes slow compaction with retry enabled: ${trigger}`, { timeout: 30000 }, async () => {
+async function runOmp(flags, scenario) {
   const temporary = await mkdtemp(join(tmpdir(), "omp-turnflow-"));
   const workspace = join(temporary, "workspace");
   await mkdir(workspace);
@@ -34,6 +33,7 @@ test(`real omp serializes slow compaction with retry enabled: ${trigger}`, { tim
     "--thinking", "off", "--no-lsp", "--no-skills", "--no-rules",
     "--no-context-files", "--no-title", "--offline", "--tools", "read",
     "--system-prompt", "You are a deterministic extension integration test.",
+    ...flags,
   ], { cwd: workspace, env, windowsHide: true, stdio: ["pipe", "pipe", "pipe"] });
 
   const frames = [];
@@ -99,6 +99,23 @@ test(`real omp serializes slow compaction with retry enabled: ${trigger}`, { tim
     await command("set_auto_retry", { enabled: false });
     await command("set_auto_compaction", { enabled: false });
     await command("set_cache_warming", { mode: "off" });
+    await scenario({ command, frames, prompt, waitFor, workspace });
+    assert.deepEqual(frames.filter(f => f.type === "extension_error"), []);
+    child.stdin.end();
+    assert.deepEqual(await exited, { code: 0, signal: null }, stderr);
+    console.log(`omp RPC: pid=${child.pid}, exit=0`);
+  } finally {
+    lines.close();
+    if (child.exitCode === null && child.signalCode === null) child.kill();
+    await exited;
+    await rm(temporary, { recursive: true, force: true });
+  }
+}
+
+for (const trigger of ["trigger-limit", "trigger-limit-retryable"]) {
+  test(`real omp serializes slow compaction with retry enabled: ${trigger}`, { timeout: 30000 }, () => runOmp([], scenario));
+
+  async function scenario({ command, frames, prompt, waitFor }) {
     await prompt("seed");
     for (const text of ["trigger-network", "trigger-balance", "trigger-model"]) await prompt(text);
     assert.equal(frames.filter(f => f.type === "manual_compaction_start").length, 0);
@@ -123,21 +140,47 @@ test(`real omp serializes slow compaction with retry enabled: ${trigger}`, { tim
       f.message?.content?.some(b => b.type === "text" && b.text === "AFTER_COMPACTION")),
       "the real provider call must see the persisted summary");
     assert.equal(frames.filter(f => f.type === "manual_compaction_start").length, 1);
-    assert.deepEqual(frames.filter(f => f.type === "extension_error"), []);
     const network = await prompt("retry-network-once");
     assert.ok(frames.slice(network).some(f => f.type === "auto_retry_start"),
       "ordinary network-error retry must remain enabled");
     assert.ok(frames.slice(network).some(f => f.type === "message_end" &&
       f.message?.content?.some(b => b.type === "text" && b.text === "NETWORK_RECOVERED")));
     assert.equal(frames.filter(f => f.type === "manual_compaction_start").length, 1);
-    child.stdin.end();
-    assert.deepEqual(await exited, { code: 0, signal: null }, stderr);
-    console.log(`omp RPC: pid=${child.pid}, trigger=${trigger}, slow-compact=1, stale-request-retry=0, network-retry=ok, summary-replay=ok, exit=0`);
-  } finally {
-    lines.close();
-    if (child.exitCode === null && child.signalCode === null) child.kill();
-    await exited;
-    await rm(temporary, { recursive: true, force: true });
+    console.log(`trigger=${trigger}, slow-compact=1, stale-request-retry=0, network-retry=ok, summary-replay=ok`);
   }
-});
 }
+
+test("real omp folds only the outbound request and keeps the full local branch", { timeout: 30000 }, () =>
+  runOmp(["--turnflow", "turnflow-test:4:2"], async ({ command, frames, prompt }) => {
+    for (let i = 1; i <= 5; i++) await prompt(`step-${i}`);
+    const start = await prompt("inspect-history");
+    const answer = frames.slice(start).find(f => f.type === "message_end" && f.message.role === "assistant");
+    const { firstUnchanged, users, replies } = JSON.parse(answer.message.content[0].text);
+    assert.equal(firstUnchanged, true, "keep the complete original prompt including any host reminder");
+    assert.match(users[0], /step-1$/);
+    assert.deepEqual(users.slice(1), ["step-2", "step-3", "step-4", "step-5", "inspect-history"]);
+    assert.match(replies[0], /前 2 轮[\s\S]*done-1[\s\S]*done-2/);
+    assert.deepEqual(replies.slice(1), ["done-3", "done-4", "done-5"]);
+    const { response } = await command("get_entries");
+    const entries = Array.isArray(response.data) ? response.data : response.data.entries;
+    const local = entries.filter(e => e.type === "message" && e.message.role === "assistant");
+    assert.deepEqual(local.slice(0, 5).map(e => e.message.content[0].text),
+      ["done-1", "done-2", "done-3", "done-4", "done-5"]);
+    assert.equal(entries.some(e => e.type === "compaction"), false);
+    assert.equal(frames.filter(f => f.type === "agent_start").length, 6);
+  }));
+
+test("real omp can continue from a tool across the folding boundary", { timeout: 30000 }, () =>
+  runOmp(["--turnflow", "turnflow-test:4:2"], async ({ frames, prompt, workspace }) => {
+    await writeFile(join(workspace, "proof.txt"), "TURNFLOW_READ_OK");
+    for (const text of ["run-read", "step-3", "step-4", "run-read"]) await prompt(text);
+    const start = await prompt("inspect-history");
+    const answer = frames.slice(start).find(f => f.type === "message_end" && f.message.role === "assistant");
+    const { replies, calls, results } = JSON.parse(answer.message.content[0].text);
+    assert.equal(frames.filter(f => f.type === "tool_execution_end" && !f.isError).length, 2);
+    assert.match(replies[0], /前 4 轮[\s\S]*read:ok/);
+    assert.doesNotMatch(replies[0], /TURNFLOW_READ_OK/);
+    assert.deepEqual(calls, ["read_2"]);
+    assert.deepEqual(results, ["read_2"]);
+    assert.equal(replies.at(-1), "read-complete");
+  }));

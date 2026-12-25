@@ -3,6 +3,8 @@ import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai";
 // Test-only deterministic provider. Production never loads this file.
 export default function fixture(pi) {
   let networkAttempts = 0;
+  let reads = 0;
+  let firstPrompt;
   pi.registerProvider("turnflow-test", {
     baseUrl: "http://127.0.0.1/unused",
     apiKey: "unused-local-test-key",
@@ -13,8 +15,13 @@ export default function fixture(pi) {
       contextWindow: 128000, maxTokens: 4096,
     }],
     streamSimple(model, context, options) {
-      const last = context.messages.at(-1)?.content;
-      const prompt = typeof last === "string" ? last : (last ?? []).filter(b => b.type === "text").map(b => b.text).join("");
+      const readText = ({ content }) => typeof content === "string" ? content :
+        (content ?? []).filter(b => b.type === "text").map(b => b.text).join("");
+      const last = context.messages.at(-1);
+      const rawPrompt = readText(last);
+      firstPrompt ??= rawPrompt;
+      // OMP may prepend the runtime reminder to the first request. Strip only for dispatch.
+      const prompt = rawPrompt.replace(/^<system-reminder>[\s\S]*?<\/system-reminder>/, "");
       const errors = {
         "trigger-network": "ECONNRESET: The socket connection was closed unexpectedly.",
         "trigger-balance": "403 Insufficient account balance (type=INSUFFICIENT_BALANCE)",
@@ -27,8 +34,21 @@ export default function fixture(pi) {
       }
       const errorMessage = errors[prompt];
       let text;
-      if (prompt === "seed") text = "Established task context to retain during compaction. ".repeat(120);
-      else if (prompt === "continue-manually") {
+      if (last.role === "toolResult") text = rawPrompt.includes("TURNFLOW_READ_OK") ? "read-complete" : "read-failed";
+      else if (prompt === "run-read") text = "";
+      else if (prompt === "seed") text = "Established task context to retain during compaction. ".repeat(120);
+      else if (/^step-\d+$/.test(prompt)) text = prompt.replace("step", "done");
+      else if (prompt === "inspect-history") {
+        const users = context.messages.filter(m => m.role === "user").map(readText);
+        text = JSON.stringify({
+          firstUnchanged: users[0] === firstPrompt,
+          users,
+          replies: context.messages.filter(m => m.role === "assistant").map(readText),
+          calls: context.messages.filter(m => m.role === "assistant").flatMap(m =>
+            m.content.filter(b => b.type === "toolCall").map(b => b.id)),
+          results: context.messages.filter(m => m.role === "toolResult").map(m => m.toolCallId),
+        });
+      } else if (prompt === "continue-manually") {
         text = JSON.stringify(context.messages).includes("TURNFLOW_TEST_SUMMARY") ? "AFTER_COMPACTION" : "MISSING_SUMMARY";
       } else if (prompt === "retry-network-once") text = "NETWORK_RECOVERED";
       else text = "TURNFLOW_TEST_SUMMARY: Preserve the established task; the last request reached its session turn limit.";
@@ -43,11 +63,23 @@ export default function fixture(pi) {
         },
         ...(errorMessage ? { errorMessage } : {}),
       };
+      if (prompt === "run-read") {
+        message.stopReason = "toolUse";
+        message.content = [{ type: "toolCall", id: `read_${++reads}`, name: "read",
+          arguments: { i: "Reading fixture proof", path: "proof.txt" } }];
+      }
       const stream = new AssistantMessageEventStream();
       const finish = () => {
+        if (message.stopReason === "toolUse") {
+          const toolCall = message.content[0];
+          stream.push({ type: "start", partial: { ...message, content: [] } });
+          stream.push({ type: "toolcall_start", contentIndex: 0, partial: message });
+          stream.push({ type: "toolcall_delta", contentIndex: 0, delta: JSON.stringify(toolCall.arguments), partial: message });
+          stream.push({ type: "toolcall_end", contentIndex: 0, toolCall, partial: message });
+        }
         stream.push(errorMessage
           ? { type: "error", reason: "error", error: message }
-          : { type: "done", reason: "stop", message });
+          : { type: "done", reason: message.stopReason, message });
         stream.end();
       };
       const isSummary = !errorMessage && text.startsWith("TURNFLOW_TEST_SUMMARY");
