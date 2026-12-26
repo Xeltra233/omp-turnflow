@@ -20,6 +20,7 @@ function harness(flag, dir = join(sandbox, "unconfigured")) {
   const commands = new Map();
   const calls = [];
   const notices = [];
+  const sent = [];
   const state = { session: "session-a", idle: true, queued: false };
   const ctx = {
     mode: "rpc", model: { provider: "fixture" },
@@ -41,6 +42,7 @@ function harness(flag, dir = join(sandbox, "unconfigured")) {
   const flags = new Map();
   turnflow({
     pi: { getAgentDir: () => dir },
+    sendUserMessage: (...args) => sent.push(args),
     on: (name, handler) => handlers.set(name, handler),
     registerCommand: (name, command) => commands.set(name, command),
     registerFlag: (name, options) => flags.set(name, options),
@@ -49,7 +51,7 @@ function harness(flag, dir = join(sandbox, "unconfigured")) {
   const emit = (type, data = {}) => handlers.get(type)({ type, ...data }, ctx);
   emit("session_start");
   return {
-    state, ctx, calls, notices, emit,
+    state, ctx, calls, notices, emit, sent,
     configure: (args = "") => commands.get("turnflow").handler(args, ctx),
     request: messages => emit("context", { messages })?.messages ?? messages,
     end: (...messages) => handlers.get("message_end")({ message: messages.at(-1) }, ctx),
@@ -207,6 +209,198 @@ test("extension instances do not share compaction guards", async () => {
   await second.flush();
   assert.equal(first.calls.length, 1);
   assert.equal(second.calls.length, 1);
+});
+
+const cumulative = "400 本会话累计调用已达 100 次上限，请新开会话继续（前面已合格记录不受影响） (type=invalid_request_error param=invalid_request_error)\nraw-http-request=fixture.json";
+const entry = message => ({ type: "message", message });
+
+test("cumulative cap warns once without compacting or responding to generic 400s", () => {
+  const h = harness();
+  h.end(user(cumulative));
+  h.end(assistant(cumulative, { stopReason: "aborted" }));
+  h.end(assistant(cumulative.replace("400", "403")));
+  h.end(assistant("400 bad input (type=invalid_request_error param=invalid_request_error)"));
+  h.end(assistant(`400 unrelated: ${cumulative}`));
+  assert.deepEqual(h.notices, []);
+  h.end(assistant(cumulative));
+  h.end(assistant(cumulative));
+  assert.equal(h.notices.length, 1);
+  assert.match(h.notices[0][0], /\/turnflow continue/);
+  assert.equal(h.calls.length, 0);
+});
+
+test("cumulative cap after restart and empty abort uses only the active compacted tail", async () => {
+  const h = harness();
+  const branch = [entry(user("before cut")), { id: "kept", ...entry(reply("progress")) },
+    { type: "compaction", firstKeptEntryId: "kept", summary: "active task" },
+    entry({ role: "toolResult", toolName: "read", content: "private-output" }),
+    entry(assistant(cumulative)), entry(assistant("abort", { stopReason: "aborted", content: [] })),
+    { type: "custom" }];
+  h.ctx.sessionManager.getBranch = () => branch;
+  h.ctx.sessionManager.getSessionFile = () => "parent.jsonl";
+  const copied = [];
+  h.ctx.newSession = async ({ parentSession, setup }) => {
+    assert.equal(parentSession, "parent.jsonl");
+    h.state.session = "new";
+    await setup({ getSessionId: () => "new", appendMessage: m => copied.push(m) });
+    return { cancelled: false };
+  };
+  await h.configure("continue");
+  assert.equal(h.sent.length, 1);
+  assert.equal(h.sent[0][1].attribution, "agent");
+  assert.match(h.sent[0][0], /active task.*progress.*read:ok/);
+  assert.doesNotMatch(JSON.stringify([copied, h.sent]), /before cut|private-output|fixture.json/);
+});
+
+test("cumulative handoff does not cross a reset, duplicate host history or leak after switching", async () => {
+  const h = harness("fixture");
+  const task = { ...user("active"), timestamp: 33 };
+  const branch = [{ id: "cut", ...entry(user("forgotten")) }, { type: "compaction", firstKeptEntryId: "cut", summary: "old" },
+    { type: "reset_boundary" }, entry(task), entry(assistant(cumulative))];
+  h.ctx.sessionManager.getBranch = () => branch;
+  h.ctx.sessionManager.getSessionFile = () => "parent.jsonl";
+  const copied = [];
+  h.ctx.newSession = async ({ setup }) => {
+    h.state.session = "target";
+    await setup({ getSessionId: () => "target", appendMessage: m => copied.push(m) });
+    return { cancelled: false };
+  };
+  await h.configure("continue");
+  assert.deepEqual(copied, [task]);
+  assert.doesNotMatch(h.sent[0][0], /old|forgotten/);
+  const continuation = { ...user("continue"), timestamp: 45 };
+  assert.deepEqual(h.request([continuation]), [task, continuation]);
+  assert.deepEqual(h.request([task, continuation]), [task, continuation]);
+  h.emit("session_switch");
+  assert.deepEqual(h.request([continuation]), [continuation]);
+});
+
+test("cumulative cap rejects overlapping switches and never sends to an unconfirmed session", async () => {
+  const h = harness();
+  h.ctx.sessionManager.getBranch = () => [entry(user("task")), entry(assistant(cumulative))];
+  h.ctx.sessionManager.getSessionFile = () => "parent.jsonl";
+  const gate = Promise.withResolvers();
+  let attempts = 0;
+  h.ctx.newSession = async ({ setup }) => {
+    attempts++;
+    await setup({ getSessionId: () => "other", appendMessage() {} });
+    return gate.promise;
+  };
+  const pending = h.configure("continue");
+  await h.configure("continue");
+  gate.resolve({ cancelled: false });
+  await pending;
+  assert.equal(attempts, 1);
+  assert.deepEqual(h.sent, []);
+  assert.equal(h.notices.at(-1)[1], "error");
+});
+
+test("cumulative cap cannot switch on a stale error, a reset or a busy session; cancellation never sends", async () => {
+  const h = harness();
+  const branch = [entry(user("task")), entry(assistant(cumulative))];
+  h.ctx.sessionManager.getBranch = () => branch;
+  h.ctx.sessionManager.getSessionFile = () => "old.jsonl";
+  let attempts = 0;
+  h.ctx.newSession = async () => { attempts++; return { cancelled: true }; };
+  for (const tail of [entry(user("new")), entry(reply("done")), entry(assistant("400 bad input")), { type: "reset_boundary" }]) {
+    branch.push(tail);
+    await h.configure("continue");
+    branch.pop();
+  }
+  h.state.queued = true;
+  await h.configure("continue");
+  h.state.queued = false;
+  assert.equal(attempts, 0);
+  await h.configure("continue");
+  assert.equal(attempts, 1);
+  assert.deepEqual(h.sent, []);
+});
+
+test("cumulative cap waits for the child and result delivery, then sends once and stops on a second cap", async () => {
+  const h = harness();
+  const { ctx } = h;
+  const branch = [entry(user("task")), entry(assistant(cumulative))];
+  ctx.sessionManager.getBranch = () => branch;
+  ctx.sessionManager.getSessionFile = () => "old.jsonl";
+  ctx.agent = { kind: "main" };
+  let timer;
+  ctx.setTimeout = cb => { timer = cb; return 1; };
+  ctx.clearTimer = () => { timer = undefined; };
+  const jobs = { running: [{ type: "task", id: "worker" }], delivery: {} };
+  ctx.getAsyncJobSnapshot = () => jobs;
+  ctx.newSession = async ({ setup }) => {
+    h.state.session = "next";
+    await setup({ getSessionId: () => "next", appendMessage() {} });
+    return { cancelled: false };
+  };
+  h.end(branch[1].message);
+  h.emit("agent_end");
+  await timer();
+  assert.equal(h.state.session, "session-a");
+  jobs.running = [];
+  jobs.delivery.queued = 1;
+  await timer();
+  assert.equal(h.state.session, "session-a");
+  jobs.delivery.queued = 0;
+  await timer();
+  assert.equal(h.sent.length, 1);
+  h.end(assistant(cumulative, { timestamp: 2 }));
+  h.emit("agent_end");
+  assert.match(h.notices.at(-1)[0], /停止自动续接/);
+  assert.equal(h.sent.length, 1);
+});
+
+test("cumulative handoff includes worker reports after the error but no raw shell or failed output", async () => {
+  const h = harness();
+  const report = (content, ...jobs) => ({ type: "custom_message", customType: "async-result", content, details: { jobs } });
+  const task = { jobId: "worker", type: "task", status: "completed" };
+  const shell = { jobId: "process", type: "bash", status: "completed" };
+  const branch = [report("prior-branch", task), { type: "reset_boundary" }, entry(user("task")),
+    entry(assistant(cumulative)), report("shell-only", shell), report("mixed-secret", task, shell),
+    report("failure-detail", { ...task, status: "failed" }), report([{ type: "text", text: "worker-finished" }], task)];
+  h.ctx.sessionManager.getBranch = () => branch;
+  h.ctx.sessionManager.getSessionFile = () => "parent.jsonl";
+  h.ctx.newSession = async ({ setup }) => {
+    h.state.session = "next";
+    await setup({ getSessionId: () => "next", appendMessage() {} });
+    return { cancelled: false };
+  };
+  await h.configure("continue");
+  assert.match(h.sent[0][0], /worker:failed.*worker-finished/);
+  assert.doesNotMatch(h.sent[0][0], /prior-branch|shell-only|mixed-secret|failure-detail/);
+});
+
+test("cumulative automation does not discard drafts or act after a switch, new input, success or shutdown", async () => {
+  for (const reason of ["draft", "session_switch", "input", "success", "session_shutdown", "session_tree", "approval"]) {
+    const h = harness();
+    h.ctx.agent = { kind: "main" };
+    let deferred;
+    h.ctx.setTimeout = cb => { deferred = cb; return 17; };
+    h.ctx.clearTimer = id => assert.equal(id, 17);
+    h.ctx.ui.getEditorText = () => reason === "draft" ? "unsent" : "";
+    h.ctx.getPendingToolApprovals = () => reason === "approval" ? [{}] : [];
+    h.ctx.sessionManager.getBranch = () => [entry(user("task")), entry(assistant(cumulative))];
+    h.ctx.sessionManager.getSessionFile = () => "parent.jsonl";
+    h.ctx.newSession = () => assert.fail(reason);
+    h.end(assistant(cumulative));
+    h.emit("agent_end");
+    if (reason === "input") h.end(user("new task"));
+    if (reason === "success") h.end(reply("finished"));
+    if (reason.startsWith("session_")) h.emit(reason);
+    await deferred();
+    assert.deepEqual(h.sent, []);
+    if (reason === "draft" || reason === "approval") assert.match(h.notices.at(-1)[0], /未提交输入/);
+  }
+});
+test("a subagent cumulative cap must not switch the main session", () => {
+  const h = harness();
+  h.ctx.agent = { kind: "sub", depth: 0 };
+  h.ctx.setTimeout = () => assert.fail("no parent transition timer");
+  h.end(assistant(cumulative));
+  h.emit("agent_end");
+  assert.deepEqual(h.sent, []);
+  assert.deepEqual(h.notices, []);
+  assert.equal(h.calls.length, 0);
 });
 
 const user = content => ({ role: "user", content });

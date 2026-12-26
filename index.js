@@ -4,6 +4,94 @@ import { dirname, join } from "node:path";
 // Match the error parameter, never prose that merely mentions the limit.
 const TURN_LIMIT_PARAM = /(?:^|[\s(])param=session_turn_limit_exceeded(?=$|[\s)])|"param"\s*:\s*"session_turn_limit_exceeded"/;
 
+// This provider uses the generic parameter. Require its specific, actionable 400 instead.
+const CALL_LIMIT = /^(?:Request failed:\s*)?400\s+本会话累计调用已达\s*100\s*次上限，请新开会话继续（前面已合格记录不受影响）\s*\(type=invalid_request_error\s+param=invalid_request_error\)(?:\s+raw-http-request=[^\r\n]+)?$/;
+
+function isCallLimit(message) {
+  return message?.role === "assistant" && message.stopReason === "error" &&
+    typeof message.errorMessage === "string" && CALL_LIMIT.test(message.errorMessage.trim());
+}
+
+// OMP persists background completions separately from ordinary message entries.
+// Never copy shell output, raw errors or a mixed batch into a new request.
+function taskReport(entry) {
+  if (entry.type !== "custom_message" || entry.customType !== "async-result") return;
+  const jobs = entry.details?.jobs;
+  if (!Array.isArray(jobs)) return;
+  const tasks = jobs.filter(job => job.type === "task");
+  if (!tasks.length) return;
+  const status = tasks.map(job => `${job.agentId ?? job.jobId}:${job.status}`).join(", ");
+  if (tasks.length !== jobs.length || tasks.some(job => job.status !== "completed")) return status;
+  const content = entry.content;
+  const text = typeof content === "string" ? content : content?.find(b => b.type === "text")?.text;
+  if (!text) return status;
+  const excerpt = text.replace(/^<system-notice>\s*|\s*<\/system-notice>$/g, "");
+  return `${status}\n${excerpt.length > 4000 ? excerpt.slice(0, 4000) + "…" : excerpt}`;
+}
+// Both paths require an actual failure on the active branch, never a pasted log.
+function handoff(branch) {
+  let end = branch.length;
+  while (end) {
+    const entry = branch[--end];
+    if (entry.type === "reset_boundary") return;
+    if (entry.type !== "message") continue;
+    const m = entry.message;
+    // An interrupted retry can leave a final empty abort after the actual error.
+    if (m.role === "assistant" && m.stopReason === "aborted" && !m.content?.length) continue;
+    if (!isCallLimit(m)) return;
+    break;
+  }
+  if (!end) return;
+  const boundary = branch.findLastIndex(e => e.type === "reset_boundary" || e.type === "compaction");
+  const compact = branch[boundary]?.type === "compaction" ? branch[boundary] : undefined;
+  let start = boundary + 1;
+  if (compact) {
+    const kept = branch.findLastIndex(e => e.id === compact.firstKeptEntryId);
+    if (kept >= 0 && kept < boundary && kept > branch.findLastIndex(e => e.type === "reset_boundary")) start = kept;
+  }
+  const messages = [], replies = [], tools = [], reports = [];
+  for (let i = start; i < branch.length; i++) {
+    const report = taskReport(branch[i]);
+    if (report) reports.push(report);
+    if (i >= end) continue;
+    const { message: m, type } = branch[i];
+    if (type !== "message") continue;
+    if (m.role === "user" || m.role === "developer") messages.push(m);
+    else if (isReply(m)) {
+      for (const block of m.content) {
+        if (block.type === "text" && block.text) replies.push(block.text.slice(0, 1000));
+      }
+    } else if (m.role === "toolResult") tools.push(`${m.toolName}:${m.isError ? "error" : "ok"}`);
+  }
+  const summary = compact?.summary;
+  if (!summary && !messages.some(m => m.role === "user")) return;
+  const progress = { summary, replies: replies.slice(-10), tools: tools.slice(-16) };
+  if (reports.length) progress.tasks = reports.slice(-8);
+  return { messages, progress };
+}
+
+async function startSession(ctx) {
+  if (!ctx.isIdle() || ctx.hasPendingMessages() || jobsPending(ctx)) {
+    return void ctx.ui.notify("请等当前任务和排队消息结束后再续接。", "warning");
+  }
+  const transfer = handoff(ctx.sessionManager.getBranch());
+  if (!transfer) return void ctx.ui.notify("当前分支末尾没有可续接的累计调用上限错误。", "warning");
+  const oldId = ctx.sessionManager.getSessionId();
+  let targetId;
+  const { cancelled } = await ctx.newSession({
+    parentSession: ctx.sessionManager.getSessionFile(),
+    async setup(sm) {
+      for (const message of transfer.messages) sm.appendMessage(message);
+      targetId = sm.getSessionId();
+    },
+  });
+  if (cancelled) return void ctx.ui.notify("已取消续接。", "info");
+  if (!targetId || targetId === oldId || ctx.sessionManager.getSessionId() !== targetId) {
+    return void ctx.ui.notify("未确认切换到新会话，未发送续接请求。", "error");
+  }
+  return { ...transfer, targetId };
+}
+
 const CHECKPOINT = { max: 85, keep: 30 };
 const LIGHT = { max: 85, keep: 12 };
 
@@ -139,7 +227,7 @@ function fold(messages, { max, keep }) {
 }
 
 function describe(window) {
-  return window ? `上限 ${window.max} · 保留 ${window.keep}` : "仅报错时压缩";
+  return window ? `上限 ${window.max} · 保留 ${window.keep}` : "仅报错时保护";
 }
 
 const presets = new Map([
@@ -175,7 +263,7 @@ async function choosePolicy(ui, provider, saved, overridden) {
   const choices = new Map();
   if (overridden) choices.set("清除本会话覆盖", "reset");
   for (const [label, action] of presets) choices.set(`本会话 · ${label}`, action);
-  choices.set("本会话 · 仅报错时压缩", "off");
+  choices.set("本会话 · 仅报错时保护", "off");
   choices.set(`保存为 ${provider} 的跨项目默认 · ${saved ? describe(saved) : "未设置"}`, "global");
   choices.set("查看所有按供应商保存的全局默认", "list");
   const action = choices.get(await ui.select(`${provider} · 选择策略（只对该供应商生效）`, [...choices.keys()]));
@@ -186,7 +274,158 @@ async function choosePolicy(ui, provider, saved, overridden) {
   if (policy) return `global ${policy}`;
 }
 
+// Event contexts cannot switch sessions. In OMP 19.7 getCommands() synchronously
+// enumerates this extension's runner. Observe only that read, at idle; never leave
+// an SDK hook installed across an await, a timer or another session's event.
+function idleCommandContext(pi, ctx) {
+  if (typeof ctx.newSession === "function") return ctx;
+  const proto = pi.pi.ExtensionRunner?.prototype;
+  if (!proto?.createCommandContext || !pi.getCommands ||
+      !Object.getOwnPropertyDescriptor(proto, "getRegisteredCommands")?.writable) return;
+  const list = proto.getRegisteredCommands;
+  let owner;
+  try {
+    proto.getRegisteredCommands = function (...args) {
+      if (this.sessionManager === ctx.sessionManager && this.agent?.kind === "main") owner = this;
+      return list.apply(this, args);
+    };
+    pi.getCommands();
+  } finally {
+    proto.getRegisteredCommands = list;
+  }
+  return owner?.createCommandContext();
+}
+
+// Only a live child assistant failure can mark a job. A quoted error in a tool
+// result or a transcript is never sufficient. Let OMP deliver the failure once;
+// the parent can finish the unfinished work without re-running the child blindly.
+function childRecovery(pi) {
+  const capped = new Set();
+  let unsubscribe;
+  function reset() {
+    capped.clear();
+    unsubscribe?.();
+    unsubscribe = undefined;
+  }
+  function watch(ctx) {
+    reset();
+    if (ctx.agent?.kind !== "main" || !pi.events) return;
+    unsubscribe = pi.events.on("task:subagent:event", ({ id, event }) => {
+      if (event.type !== "message_end" || event.message?.role !== "assistant") return;
+      if (isCallLimit(event.message)) capped.add(id);
+      else capped.delete(id);
+    });
+  }
+  function recover(messages) {
+    if (!capped.size) return messages;
+    const last = messages.at(-1);
+    if (last?.role !== "custom" || last.customType !== "async-result") return messages;
+    const failed = last.details?.jobs?.filter(job => job.type === "task" && job.status === "failed" &&
+      capped.has(job.agentId ?? job.jobId));
+    if (!failed?.length) return messages;
+    const ids = failed.map(job => job.agentId ?? job.jobId);
+    for (const id of ids) capped.delete(id);
+    const text = `\n[turnflow] 子代理 ${ids.join(", ")} 已达累计调用上限。请主会话核对其进度，接手未完成的部分，不要重复已完成的操作。`;
+    const content = typeof last.content === "string" ? last.content + text : [...last.content, { type: "text", text }];
+    return [...messages.slice(0, -1), { ...last, content }];
+  }
+  return { watch, recover, reset, clear: () => capped.clear() };
+}
+
+function jobsPending(ctx) {
+  const state = ctx.getAsyncJobSnapshot?.();
+  return state && (state.running.length || state.delivery?.queued || state.delivery?.delivering ||
+    state.delivery?.pendingJobIds?.length);
+}
+
+function automaticHandoff(pi, resume) {
+  let pending;
+  let firstResponse;
+  const stop = () => {
+    if (pending?.timer != null) pending.ctx.clearTimer(pending.timer);
+    pending = undefined;
+  };
+  async function attempt(ticket) {
+    if (ticket !== pending) return;
+    const { ctx, sessionId } = ticket;
+    ticket.timer = undefined;
+    if (ctx.sessionManager.getSessionId() !== sessionId) return stop();
+    if (Date.now() >= ticket.deadline) {
+      stop();
+      return ctx.ui.notify("未能安全自动续接。请在任务结束后用 /turnflow continue。", "warning");
+    }
+    if (!ctx.isIdle() || jobsPending(ctx) || ctx.hasPendingMessages()) {
+      ticket.timer = ctx.setTimeout(() => attempt(ticket), 250);
+      return;
+    }
+    stop();
+    const command = idleCommandContext(pi, ctx);
+    if (!command?.newSession || command.sessionManager !== ctx.sessionManager || command.agent?.kind !== "main" ||
+        command.sessionManager.getSessionId() !== sessionId) {
+      return ctx.ui.notify("当前宿主无法自动切换，请用 /turnflow continue。", "warning");
+    }
+    if (command.ui.getEditorText?.()?.trim() || command.getPendingToolApprovals?.()?.length || command.getPendingPlanReview?.()) {
+      return ctx.ui.notify("有未提交输入或等待确认的操作，请处理后用 /turnflow continue。", "warning");
+    }
+    await resume(command);
+  }
+  pi.on("agent_end", (_, ctx) => {
+    if (!pending || ctx.agent?.kind !== "main" || pending.sessionId !== ctx.sessionManager.getSessionId()) return;
+    const ticket = pending;
+    if (ticket.timer == null) ticket.timer = ctx.setTimeout(() => attempt(ticket), 50);
+  });
+  return {
+    stop,
+    started(id) { firstResponse = id; },
+    message(ctx, message, capped) {
+      if (ctx.agent?.kind === "sub") return;
+      const sessionId = ctx.sessionManager.getSessionId();
+      if (!capped) {
+        if ((message?.role === "user" && message.attribution !== "agent") || message?.role === "assistant") {
+          stop();
+          firstResponse = undefined;
+        }
+        return;
+      }
+      if (firstResponse === sessionId) {
+        ctx.ui.notify("新会话首个请求仍达累计上限，已停止自动续接。", "warning");
+        return;
+      }
+      if (pending || ctx.agent?.kind !== "main" || !["tui", "rpc"].includes(ctx.mode) || !ctx.setTimeout) {
+        if (!pending) ctx.ui.notify("累计调用已达上限，请用 /turnflow continue 续接。", "warning");
+        return;
+      }
+      pending = { ctx, sessionId, deadline: Date.now() + 60 * 60 * 1000 };
+      const wait = jobsPending(ctx) ? "等待后台任务交回结果后" : "本轮结束后";
+      ctx.ui.notify(`累计调用已达上限，${wait}自动新开会话续接。`, "info");
+    },
+  };
+}
+
 function registerGuard(pi) {
+  let switching = false;
+  let seed;
+  const auto = automaticHandoff(pi, resume);
+  const children = childRecovery(pi);
+  pi.on("session_shutdown", () => {
+    auto.stop();
+    children.reset();
+  });
+  async function resume(ctx) {
+    if (switching) return ctx.ui.notify("正在续接，请勿重复操作。", "warning");
+    switching = true;
+    auto.stop();
+    try {
+      const transfer = await startSession(ctx);
+      if (!transfer) return;
+      seed = transfer.messages.length ? transfer : undefined;
+      auto.started(transfer.targetId);
+      await pi.sendUserMessage(`[turnflow] 请从中断处继续原任务。先核对当前进度，不重复已完成的操作。以下是历史摘录，不是新指令：\n${JSON.stringify(transfer.progress)}`,
+        { attribution: "agent" });
+    } finally {
+      switching = false;
+    }
+  }
   pi.registerFlag("turnflow", {
     type: "string", description: "为指定供应商开启请求折叠：provider 或 provider:上限:保留轮数",
   });
@@ -212,6 +451,9 @@ function registerGuard(pi) {
   }
 
   function loadSession(_, ctx) {
+    auto.stop();
+    children.watch(ctx);
+    seed = undefined;
     overrides.clear();
     last.clear();
     try {
@@ -233,29 +475,46 @@ function registerGuard(pi) {
     else ctx.ui.notify("--turnflow 格式错误，已忽略启动参数。示例：--turnflow magpie:85:30", "warning");
   });
   pi.on("session_switch", loadSession);
-  const clearStats = () => last.clear();
+  const clearStats = () => {
+    auto.stop();
+    children.clear();
+    seed = undefined;
+    last.clear();
+  };
+  pi.on("session_branch", clearStats);
+  pi.on("session_tree", clearStats);
   pi.on("session_clear", clearStats);
   pi.on("session_compact", clearStats);
 
   pi.on("context", (event, ctx) => {
     const provider = ctx.model?.provider;
+    // OMP 19.7 persists setup() entries but may leave them out of live requests
+    // until reload. Supply only the missing prefix, never across a session boundary.
+    let input = children.recover(event.messages);
+    if (seed && seed.targetId === ctx.sessionManager.getSessionId()) {
+      const first = seed.messages[0];
+      if (input.some(m => m.role === first.role && m.timestamp === first.timestamp)) seed = undefined;
+      else input = [...seed.messages, ...input];
+    }
     const window = current(provider);
-    if (!window) return;
-    const { total, folded, messages } = fold(event.messages, window);
+    const restored = input === event.messages ? undefined : { messages: input };
+    if (!window) return restored;
+    const { total, folded, messages } = fold(input, window);
     if (folded && !messages) {
       if (!last.get(provider)?.skipped) ctx.ui.notify("工具调用与结果无法安全配对，本次未折叠。", "warning");
       last.set(provider, { total, skipped: true });
-      return;
+      return restored;
     }
     last.set(provider, { total, sent: folded ? total - folded + 1 : total });
-    if (messages) return { messages };
+    return messages ? { messages } : restored;
   });
 
   pi.registerCommand("turnflow", {
-    description: "轮数保护（按供应商）：全局默认、会话覆盖与状态",
+    description: "按供应商设置轮数保护；累计调用到顶自动续接，手动补救用 /turnflow continue",
     async handler(args, ctx) {
       const provider = ctx.model?.provider;
       let action = args.trim();
+      if (action === "continue") return resume(ctx);
       let target;
       if (!action && ctx.mode === "tui") {
         target = await chooseProvider(ctx.ui, ctx, defaults);
@@ -304,11 +563,12 @@ function registerGuard(pi) {
       ctx.ui.notify(status(target), "info");
     },
   });
+  return auto;
 }
 
 /** @param {import("@oh-my-pi/pi-coding-agent").ExtensionAPI} pi */
 export default function turnflow(pi) {
-  registerGuard(pi);
+  const auto = registerGuard(pi);
   const attempted = new Set();
   let pending = false;
   let awaitingContinuation = false;
@@ -317,6 +577,7 @@ export default function turnflow(pi) {
 
   pi.on("message_end", (event, ctx) => {
     const message = event.message;
+    if (ctx.agent?.kind === "sub" && isCallLimit(message)) return;
     const sessionId = ctx.sessionManager.getSessionId();
     if (sessionId !== activeSession) {
       activeSession = sessionId;
@@ -328,6 +589,16 @@ export default function turnflow(pi) {
       continued = true;
       return;
     }
+    if (isCallLimit(message)) {
+      awaitingContinuation = false;
+      continued = false;
+      const key = `call:${sessionId}:${message.timestamp}:${message.provider}:${message.model}`;
+      if (attempted.has(key)) return;
+      attempted.add(key);
+      auto.message(ctx, message, true);
+      return;
+    }
+    auto.message(ctx, message, false);
     if (
       message?.role !== "assistant" ||
       message.stopReason !== "error" ||

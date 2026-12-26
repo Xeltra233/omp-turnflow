@@ -112,6 +112,68 @@ async function runOmp(flags, scenario, agentDir) {
   }
 }
 
+test("real omp moves a cumulative cap to a new session and continues exactly once", { timeout: 30000 }, () =>
+  runOmp([], async ({ command, frames, prompt, waitFor }) => {
+    await prompt("step-1");
+    const before = (await command("get_state")).response.data.sessionId;
+    await command("set_auto_retry", { enabled: true });
+    const start = await prompt("trigger-cumulative");
+    assert.ok(frames.slice(start).some(f => f.method === "notify" && f.message?.includes("自动新开会话续接")));
+    assert.equal(frames.filter(f => f.type === "manual_compaction_start").length, 0);
+    assert.equal(frames.slice(start).filter(f => f.type === "agent_start").length, 1);
+    const at = frames.length;
+    // No command, simulated key or extra prompt after the cap.
+    await waitFor(f => f.type === "message_end" && f.message?.content?.[0]?.text === "HANDOFF_OK", at);
+    await waitFor(f => f.type === "agent_end", at);
+    const after = (await command("get_state")).response.data.sessionId;
+    assert.ok(before && after && before !== after);
+    assert.equal(frames.slice(at).filter(f => f.type === "agent_start").length, 1);
+    const { response } = await command("get_entries");
+    const entries = Array.isArray(response.data) ? response.data : response.data.entries;
+    assert.equal(entries.some(e => e.message?.stopReason === "error"), false);
+    const next = await prompt("inspect-history");
+    const reply = frames.slice(next).find(f => f.type === "message_end" && f.message.role === "assistant");
+    const { users, replies } = JSON.parse(reply.message.content[0].text);
+    assert.equal(users.filter(text => text.endsWith("step-1")).length, 1);
+    assert.equal(users.filter(text => text === "trigger-cumulative").length, 1);
+    assert.deepEqual(replies, ["HANDOFF_OK"]);
+  }));
+
+test("real omp waits for a running subagent on cumulative cap and carries its result", { timeout: 30000 }, () =>
+  runOmp([], async ({ command, frames, prompt, waitFor }) => {
+    await prompt("step-1");
+    const before = (await command("get_state")).response.data.sessionId;
+    const start = await prompt("trigger-worker-cap");
+    await waitFor(f => f.type === "message_end" && f.message?.content?.[0]?.text === "WORKER_HANDOFF_OK", start);
+    assert.ok(frames.slice(start).some(f => f.method === "notify" && f.message.includes("等待后台任务")));
+    const after = (await command("get_state")).response.data.sessionId;
+    assert.ok(before && after && before !== after);
+    assert.equal(frames.filter(f => f.type === "manual_compaction_start").length, 0);
+  }));
+
+test("real omp stops when the first request after cumulative handoff hits the same cap", { timeout: 30000 }, () =>
+  runOmp([], async ({ command, frames, prompt, waitFor }) => {
+    const before = (await command("get_state")).response.data.sessionId;
+    const start = await prompt("trigger-double-cap");
+    await waitFor(f => f.method === "notify" && f.message?.includes("停止自动续接"), start);
+    const after = (await command("get_state")).response.data.sessionId;
+    assert.notEqual(after, before);
+    assert.equal(frames.slice(start).filter(f => f.type === "agent_start").length, 2);
+    assert.equal(frames.slice(start).filter(f => f.type === "message_end" && f.message?.stopReason === "error").length, 2);
+  }));
+
+test("real omp keeps the parent when a native task hits its own cumulative cap", { timeout: 30000 }, () =>
+  runOmp(["--tools", "read,task"], async ({ command, frames, prompt, waitFor }) => {
+    const before = (await command("get_state")).response.data.sessionId;
+    const start = await prompt("run-child");
+    await waitFor(f => f.type === "message_end" && f.message?.content?.[0]?.text === "CHILD_RECOVERED", start);
+    const results = frames.slice(start).filter(f => f.type === "message_end" && f.message?.customType === "async-result");
+    assert.equal(results.length, 1);
+    assert.equal(results[0].message.details.jobs[0].status, "failed");
+    assert.match(results[0].message.content, /本会话累计调用已达 100 次上限/);
+    assert.equal((await command("get_state")).response.data.sessionId, before);
+    assert.equal(frames.slice(start).some(f => f.method === "notify" && f.message?.includes("自动新开")), false);
+  }));
 for (const trigger of ["trigger-limit", "trigger-limit-retryable"]) {
   test(`real omp serializes slow compaction with retry enabled: ${trigger}`, { timeout: 30000 }, () => runOmp([], scenario));
 

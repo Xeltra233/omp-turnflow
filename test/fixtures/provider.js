@@ -5,6 +5,18 @@ export default function fixture(pi) {
   let networkAttempts = 0;
   let reads = 0;
   let firstPrompt;
+  pi.on("before_subagent_spawn", () => ({ model: "turnflow-test/fixture" }));
+  let workerRunning = false;
+  pi.on("before_agent_start", async (event, ctx) => {
+    if (event.prompt !== "trigger-worker-cap") return;
+    workerRunning = true;
+    await ctx.startAgent({ name: "Worker", task: "Return a fixture result" }, async ({ signal }) => {
+      await new Promise(resolve => setTimeout(resolve, 400));
+      if (signal.aborted) throw new Error("worker interrupted");
+      workerRunning = false;
+      return "WORKER_FINISHED_93";
+    });
+  });
   pi.registerProvider("turnflow-test", {
     baseUrl: "http://127.0.0.1/unused",
     apiKey: "unused-local-test-key",
@@ -24,6 +36,7 @@ export default function fixture(pi) {
       const prompt = rawPrompt.replace(/^<system-reminder>[\s\S]*?<\/system-reminder>/, "");
       const errors = {
         "trigger-network": "ECONNRESET: The socket connection was closed unexpectedly.",
+        "trigger-cumulative": "400 本会话累计调用已达 100 次上限，请新开会话继续（前面已合格记录不受影响） (type=invalid_request_error param=invalid_request_error)",
         "trigger-balance": "403 Insufficient account balance (type=INSUFFICIENT_BALANCE)",
         "trigger-model": '404 Model "gpt-6-astra" is not supported (type=model_not_found)',
         "trigger-limit": "400 当前会话模型已回复 105 轮，达到上限。This conversation has reached 105 model turns. (type=invalid_request_error param=session_turn_limit_exceeded)",
@@ -32,12 +45,26 @@ export default function fixture(pi) {
       if (prompt === "retry-network-once" && networkAttempts++ === 0) {
         errors[prompt] = errors["trigger-network"];
       }
+      if (prompt === "trigger-worker-cap" || (prompt.includes("WORKER_FINISHED_93") && !prompt.includes("[turnflow]")) ||
+          (last.role === "user" && prompt.includes("CHILD_CAP_PROBE")) || prompt === "trigger-double-cap" ||
+          (prompt.includes("[turnflow]") && context.messages.some(m => readText(m).endsWith("trigger-double-cap")))) {
+        errors[prompt] = errors["trigger-cumulative"];
+      }
       const errorMessage = errors[prompt];
       let text;
       if (last.role === "toolResult") text = rawPrompt.includes("TURNFLOW_READ_OK") ? "read-complete" : "read-failed";
-      else if (prompt === "run-read") text = "";
+      else if (prompt.includes("请主会话核对其进度") && prompt.includes("本会话累计调用已达 100 次上限")) text = "CHILD_RECOVERED";
+      else if (prompt === "run-child" || prompt === "run-read") text = "";
       else if (prompt === "seed") text = "Established task context to retain during compaction. ".repeat(120);
       else if (/^step-\d+$/.test(prompt)) text = prompt.replace("step", "done");
+      else if (prompt.includes("[turnflow]")) {
+        const users = context.messages.filter(m => m.role === "user").map(readText);
+        text = users.some(s => s.endsWith("step-1")) && users.includes("trigger-cumulative") &&
+          prompt.includes("done-1") ? "HANDOFF_OK" : "HANDOFF_INCOMPLETE";
+        if (users.includes("trigger-worker-cap") && !workerRunning && JSON.stringify(context.messages).includes("WORKER_FINISHED_93")) {
+          text = "WORKER_HANDOFF_OK";
+        }
+      }
       else if (prompt === "inspect-history") {
         const users = context.messages.filter(m => m.role === "user").map(readText);
         text = JSON.stringify({
@@ -63,6 +90,13 @@ export default function fixture(pi) {
         },
         ...(errorMessage ? { errorMessage } : {}),
       };
+      if (prompt === "run-child") {
+        message.stopReason = "toolUse";
+        message.content = [{ type: "toolCall", id: "task_fixture", name: "task", arguments: {
+          context: "Isolated provider scenario. No files or other work.",
+          tasks: [{ name: "Worker", task: "Return CHILD_CAP_PROBE", solutionSpace: "One marker only" }],
+        } }];
+      }
       if (prompt === "run-read") {
         message.stopReason = "toolUse";
         message.content = [{ type: "toolCall", id: `read_${++reads}`, name: "read",
