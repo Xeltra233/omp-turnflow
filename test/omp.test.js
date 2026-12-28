@@ -112,12 +112,15 @@ async function runOmp(flags, scenario, agentDir) {
   }
 }
 
-test("real omp moves a cumulative cap to a new session and continues exactly once", { timeout: 30000 }, () =>
-  runOmp([], async ({ command, frames, prompt, waitFor }) => {
+for (const trigger of ["trigger-cumulative", "trigger-cumulative-code"]) {
+  test(`real omp moves a cumulative cap to a new session and continues exactly once: ${trigger}`,
+    { timeout: 30000 }, () => runOmp([], scenario));
+
+  async function scenario({ command, frames, prompt, waitFor }) {
     await prompt("step-1");
     const before = (await command("get_state")).response.data.sessionId;
     await command("set_auto_retry", { enabled: true });
-    const start = await prompt("trigger-cumulative");
+    const start = await prompt(trigger);
     assert.ok(frames.slice(start).some(f => f.method === "notify" && f.message?.includes("自动新开会话续接")));
     assert.equal(frames.filter(f => f.type === "manual_compaction_start").length, 0);
     assert.equal(frames.slice(start).filter(f => f.type === "agent_start").length, 1);
@@ -135,9 +138,10 @@ test("real omp moves a cumulative cap to a new session and continues exactly onc
     const reply = frames.slice(next).find(f => f.type === "message_end" && f.message.role === "assistant");
     const { users, replies } = JSON.parse(reply.message.content[0].text);
     assert.equal(users.filter(text => text.endsWith("step-1")).length, 1);
-    assert.equal(users.filter(text => text === "trigger-cumulative").length, 1);
+    assert.equal(users.filter(text => text === trigger).length, 1);
     assert.deepEqual(replies, ["HANDOFF_OK"]);
-  }));
+  }
+}
 
 test("real omp waits for a running subagent on cumulative cap and carries its result", { timeout: 30000 }, () =>
   runOmp([], async ({ command, frames, prompt, waitFor }) => {

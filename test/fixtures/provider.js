@@ -37,6 +37,7 @@ export default function fixture(pi) {
       const errors = {
         "trigger-network": "ECONNRESET: The socket connection was closed unexpectedly.",
         "trigger-cumulative": "400 本会话累计调用已达 100 次上限，请新开会话继续（前面已合格记录不受影响） (type=invalid_request_error param=invalid_request_error)",
+        "trigger-cumulative-code": "Error Code invalid_request_error: 本会话累计调用已达 100 次上限，请新开会话继续（前面已合格记录不受影响）",
         "trigger-balance": "403 Insufficient account balance (type=INSUFFICIENT_BALANCE)",
         "trigger-model": '404 Model "gpt-6-astra" is not supported (type=model_not_found)',
         "trigger-limit": "400 当前会话模型已回复 105 轮，达到上限。This conversation has reached 105 model turns. (type=invalid_request_error param=session_turn_limit_exceeded)",
@@ -59,8 +60,8 @@ export default function fixture(pi) {
       else if (/^step-\d+$/.test(prompt)) text = prompt.replace("step", "done");
       else if (prompt.includes("[turnflow]")) {
         const users = context.messages.filter(m => m.role === "user").map(readText);
-        text = users.some(s => s.endsWith("step-1")) && users.includes("trigger-cumulative") &&
-          prompt.includes("done-1") ? "HANDOFF_OK" : "HANDOFF_INCOMPLETE";
+        const capped = users.includes("trigger-cumulative") || users.includes("trigger-cumulative-code");
+        text = users.some(s => s.endsWith("step-1")) && capped && prompt.includes("done-1") ? "HANDOFF_OK" : "HANDOFF_INCOMPLETE";
         if (users.includes("trigger-worker-cap") && !workerRunning && JSON.stringify(context.messages).includes("WORKER_FINISHED_93")) {
           text = "WORKER_HANDOFF_OK";
         }
