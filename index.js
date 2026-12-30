@@ -5,7 +5,7 @@ import { dirname, join } from "node:path";
 const TURN_LIMIT_PARAM = /(?:^|[\s(])param=session_turn_limit_exceeded(?=$|[\s)])|"param"\s*:\s*"session_turn_limit_exceeded"/;
 
 // Both formats use a generic error code. Require the full notice in a known envelope.
-const CALL_LIMIT_NOTICE = String.raw`本会话累计调用已达\s*100\s*次上限，请新开会话继续（前面已合格记录不受影响）`;
+const CALL_LIMIT_NOTICE = String.raw`本会话累计调用已达\s*100\s*次上限，(?:请新开会话继续（前面已合格记录不受影响）|跨日不清零，重发也可能计次。请新开会话继续，已有合格记录不受影响。)`;
 const HTTP_CALL_LIMIT = new RegExp(String.raw`^(?:Request failed:\s*)?400\s+${CALL_LIMIT_NOTICE}\s*\(type=invalid_request_error\s+param=invalid_request_error\)(?:\s+raw-http-request=[^\r\n]+)?$`);
 const CODE_CALL_LIMIT = new RegExp(String.raw`^Error Code invalid_request_error:\s*${CALL_LIMIT_NOTICE}$`);
 

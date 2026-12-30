@@ -112,7 +112,7 @@ async function runOmp(flags, scenario, agentDir) {
   }
 }
 
-for (const trigger of ["trigger-cumulative", "trigger-cumulative-code"]) {
+for (const trigger of ["trigger-cumulative", "trigger-cumulative-code", "trigger-cumulative-persistent"]) {
   test(`real omp moves a cumulative cap to a new session and continues exactly once: ${trigger}`,
     { timeout: 30000 }, () => runOmp([], scenario));
 

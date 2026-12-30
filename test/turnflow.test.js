@@ -213,6 +213,7 @@ test("extension instances do not share compaction guards", async () => {
 
 const cumulative = "400 本会话累计调用已达 100 次上限，请新开会话继续（前面已合格记录不受影响） (type=invalid_request_error param=invalid_request_error)\nraw-http-request=fixture.json";
 const codedCap = "Error Code invalid_request_error: 本会话累计调用已达 100 次上限，请新开会话继续（前面已合格记录不受影响）";
+const persistentCap = "Error Code invalid_request_error: 本会话累计调用已达 100 次上限，跨日不清零，重发也可能计次。请新开会话继续，已有合格记录不受影响。";
 const entry = message => ({ type: "message", message });
 
 test("cumulative cap warns once without compacting or responding to generic 400s", () => {
@@ -234,7 +235,10 @@ test("cumulative Error Code rejects quoted text, other codes and incomplete noti
   const h = harness();
   h.end(user(codedCap));
   h.end(reply(codedCap));
-  for (const text of [`log: ${codedCap}`, `${codedCap}\nunrelated`, codedCap.replace("100", "101"),
+  h.end(user(persistentCap));
+  for (const text of [persistentCap.replace("100", "101"), persistentCap.replace("请新开会话继续", "请稍后重试"),
+    persistentCap.replace("跨日不清零，重发也可能计次。", ""), `${persistentCap}\nunrelated`,
+    `log: ${codedCap}`, `${codedCap}\nunrelated`, codedCap.replace("100", "101"),
     codedCap.replace("invalid_request_error", "server_error"), codedCap.replace("请新开会话继续", "请稍后重试"),
     codedCap.replace("Error Code invalid_request_error: ", "400 "), "Error Code invalid_request_error: bad input"]) {
     h.end(assistant(text));
@@ -243,9 +247,12 @@ test("cumulative Error Code rejects quoted text, other codes and incomplete noti
   assert.equal(h.calls.length, 0);
 });
 
-test("cumulative Error Code on a resumed branch allows manual handoff without another failed request", async () => {
+test("cumulative Error Code on a resumed branch allows manual handoff without another failed request", () => checkResume(codedCap));
+test("persistent cumulative cap allows manual handoff after restart", () => checkResume(persistentCap));
+
+async function checkResume(error) {
   const h = harness();
-  const branch = [entry(user("task")), entry(reply("progress")), entry(assistant(codedCap))];
+  const branch = [entry(user("task")), entry(reply("progress")), entry(assistant(error))];
   h.ctx.sessionManager.getBranch = () => branch;
   h.ctx.sessionManager.getSessionFile = () => "parent.jsonl";
   h.ctx.newSession = async ({ parentSession, setup }) => {
@@ -258,7 +265,7 @@ test("cumulative Error Code on a resumed branch allows manual handoff without an
   assert.equal(h.sent.length, 1);
   assert.match(h.sent[0][0], /progress/);
   assert.doesNotMatch(h.sent[0][0], /invalid_request_error/);
-});
+}
 
 test("cumulative cap after restart and empty abort uses only the active compacted tail", async () => {
   const h = harness();
