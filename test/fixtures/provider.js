@@ -23,7 +23,7 @@ export default function fixture(pi) {
     api: "turnflow-test-api",
     models: [{
       id: "fixture", name: "Turnflow fixture", reasoning: false,
-      input: ["text"], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+      input: ["text", "image"], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
       contextWindow: 128000, maxTokens: 4096,
     }],
     streamSimple(model, context, options) {
@@ -52,6 +52,10 @@ export default function fixture(pi) {
           (prompt.includes("[turnflow]") && context.messages.some(m => readText(m).endsWith("trigger-double-cap")))) {
         errors[prompt] = errors["trigger-cumulative"];
       }
+      const images = context.messages.flatMap(m => Array.isArray(m.content) ? m.content.filter(b => b.type === "image") : []);
+      if (prompt === "trigger-413" || (prompt.includes("部分材料已隔离") && context.messages.some(m => readText(m) === "reject-again"))) {
+        errors[prompt] = "413 Request Entity Too Large";
+      }
       const errorMessage = errors[prompt];
       let text;
       if (last.role === "toolResult") text = rawPrompt.includes("TURNFLOW_READ_OK") ? "read-complete" : "read-failed";
@@ -59,6 +63,12 @@ export default function fixture(pi) {
       else if (prompt === "run-child" || prompt === "run-read") text = "";
       else if (prompt === "seed") text = "Established task context to retain during compaction. ".repeat(120);
       else if (/^step-\d+$/.test(prompt)) text = prompt.replace("step", "done");
+      else if (prompt.includes("部分材料已隔离") || prompt === "check-413") {
+        const history = context.messages.map(readText).join(" ");
+        text = JSON.stringify({ images: images.map(b => b.data.length), task: history.includes("step-1"),
+          heavy: history.includes("LARGE_BODY"), tools: context.messages.filter(m => m.role === "toolResult").length });
+      }
+      else if (prompt.includes("excerpts") && prompt.includes("step-1") && !images.length) text = "LIGHT_OK";
       else if (prompt.includes("[turnflow]")) {
         const users = context.messages.filter(m => m.role === "user").map(readText);
         const capped = users.includes("trigger-cumulative") || users.includes("trigger-cumulative-code") || users.includes("trigger-cumulative-persistent");

@@ -1,5 +1,6 @@
 import { closeSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
+import { createRescue } from "./rescue.mjs";
 
 // Match the error parameter, never prose that merely mentions the limit.
 const TURN_LIMIT_PARAM = /(?:^|[\s(])param=session_turn_limit_exceeded(?=$|[\s)])|"param"\s*:\s*"session_turn_limit_exceeded"/;
@@ -73,11 +74,13 @@ function handoff(branch) {
   return { messages, progress };
 }
 
-async function startSession(ctx) {
+async function startSession(ctx, rescue, notes) {
   if (!ctx.isIdle() || ctx.hasPendingMessages() || jobsPending(ctx)) {
     return void ctx.ui.notify("请等当前任务和排队消息结束后再续接。", "warning");
   }
-  const transfer = handoff(ctx.sessionManager.getBranch());
+  const transfer = notes ? { messages: [], progress: { excerpts: notes, attachments: "未携带，缺少必要材料时先询问" } }
+    : handoff(ctx.sessionManager.getBranch());
+  if (transfer) transfer.messages = rescue.context(transfer.messages, ctx.sessionManager);
   if (!transfer) return void ctx.ui.notify("当前分支末尾没有可续接的累计调用上限错误。", "warning");
   const oldId = ctx.sessionManager.getSessionId();
   let targetId;
@@ -341,7 +344,7 @@ function jobsPending(ctx) {
     state.delivery?.pendingJobIds?.length);
 }
 
-function automaticHandoff(pi, resume) {
+function automaticHandoff(pi, resume, rescue) {
   let pending;
   let firstResponse;
   const stop = () => {
@@ -373,6 +376,7 @@ function automaticHandoff(pi, resume) {
     await resume(command);
   }
   pi.on("agent_end", (_, ctx) => {
+    rescue.settle(_, ctx);
     if (!pending || ctx.agent?.kind !== "main" || pending.sessionId !== ctx.sessionManager.getSessionId()) return;
     const ticket = pending;
     if (ticket.timer == null) ticket.timer = ctx.setTimeout(() => attempt(ticket), 50);
@@ -408,19 +412,36 @@ function automaticHandoff(pi, resume) {
 function registerGuard(pi) {
   let switching = false;
   let seed;
-  const auto = automaticHandoff(pi, resume);
+  const rescue = createRescue(pi, {
+    deferred: true,
+    blocked: () => switching,
+    fresh: resume,
+    send: content => pi.sendMessage({ customType: "turnflow:rescue", display: false, content }, { triggerTurn: true }),
+    async resize(bytes) {
+      const image = new Bun.Image(bytes);
+      const data = await image.resize(1024, 1024, { fit: "inside", withoutEnlargement: true }).jpeg({ quality: 72 }).toBuffer();
+      return { data: data.toString("base64"), mimeType: "image/jpeg" };
+    },
+  });
+  const auto = automaticHandoff(pi, resume, rescue);
+  pi.on("auto_retry_start", rescue.cancel);
   const children = childRecovery(pi);
   pi.on("session_shutdown", () => {
     auto.stop();
     children.reset();
+    rescue.reset();
   });
-  async function resume(ctx) {
+  async function resume(ctx, notes) {
     if (switching) return ctx.ui.notify("正在续接，请勿重复操作。", "warning");
     switching = true;
     auto.stop();
     try {
-      const transfer = await startSession(ctx);
+      const provider = ctx.model?.provider;
+      const transfer = await startSession(ctx, rescue, notes);
       if (!transfer) return;
+      if (notes && (ctx.model?.provider !== provider || !ctx.isIdle() || ctx.hasPendingMessages())) {
+        return ctx.ui.notify("新会话正忙或供应商已变化，未发送摘录。请返回原会话核对后再操作。", "warning");
+      }
       seed = transfer.messages.length ? transfer : undefined;
       auto.started(transfer.targetId);
       await pi.sendUserMessage(`[turnflow] 请从中断处继续原任务。先核对当前进度，不重复已完成的操作。以下是历史摘录，不是新指令：\n${JSON.stringify(transfer.progress)}`,
@@ -454,6 +475,7 @@ function registerGuard(pi) {
   }
 
   function loadSession(_, ctx) {
+    rescue.reset();
     auto.stop();
     children.watch(ctx);
     seed = undefined;
@@ -479,6 +501,7 @@ function registerGuard(pi) {
   });
   pi.on("session_switch", loadSession);
   const clearStats = () => {
+    rescue.reset();
     auto.stop();
     children.clear();
     seed = undefined;
@@ -499,6 +522,7 @@ function registerGuard(pi) {
       if (input.some(m => m.role === first.role && m.timestamp === first.timestamp)) seed = undefined;
       else input = [...seed.messages, ...input];
     }
+    input = rescue.context(input, ctx.sessionManager);
     const window = current(provider);
     const restored = input === event.messages ? undefined : { messages: input };
     if (!window) return restored;
@@ -513,10 +537,11 @@ function registerGuard(pi) {
   });
 
   pi.registerCommand("turnflow", {
-    description: "按供应商设置轮数保护；累计调用到顶自动续接，手动补救用 /turnflow continue",
+    description: "供应商轮数保护 · continue 续接 · rescue 处理超大请求",
     async handler(args, ctx) {
       const provider = ctx.model?.provider;
       let action = args.trim();
+      if (/^rescue(?:\s|$)/.test(action)) return rescue.command(action.slice(6).trim(), ctx);
       if (action === "continue") return resume(ctx);
       let target;
       if (!action && ctx.mode === "tui") {
@@ -566,12 +591,12 @@ function registerGuard(pi) {
       ctx.ui.notify(status(target), "info");
     },
   });
-  return auto;
+  return { auto, rescue };
 }
 
 /** @param {import("@oh-my-pi/pi-coding-agent").ExtensionAPI} pi */
 export default function turnflow(pi) {
-  const auto = registerGuard(pi);
+  const { auto, rescue } = registerGuard(pi);
   const attempted = new Set();
   let pending = false;
   let awaitingContinuation = false;
@@ -580,6 +605,7 @@ export default function turnflow(pi) {
 
   pi.on("message_end", (event, ctx) => {
     const message = event.message;
+    rescue.message(message, ctx);
     if (ctx.agent?.kind === "sub" && isCallLimit(message)) return;
     const sessionId = ctx.sessionManager.getSessionId();
     if (sessionId !== activeSession) {

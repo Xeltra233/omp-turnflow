@@ -71,7 +71,7 @@ async function runOmp(flags, scenario, agentDir) {
     if (found) return Promise.resolve(found);
     if (processError) return Promise.reject(processError);
     return new Promise((resolveWait, rejectWait) => {
-      const timer = setTimeout(() => waiter.reject(new Error(`RPC timeout; frames=${JSON.stringify(frames)}; stderr=${stderr}`)), 10000);
+      const timer = setTimeout(() => waiter.reject(new Error(`RPC timeout; events=${frames.map(f => f.method === "notify" ? f.message : f.message?.errorMessage ?? f.type).join(", ")}; stderr=${stderr}`)), 10000);
       const waiter = {
         predicate,
         resolve(frame) { clearTimeout(timer); waiters.delete(waiter); resolveWait(frame); },
@@ -87,9 +87,9 @@ async function runOmp(flags, scenario, agentDir) {
     assert.equal(response.success, true, JSON.stringify(response));
     return { id, response };
   }
-  async function prompt(message) {
+  async function prompt(message, images) {
     const start = frames.length;
-    const { id } = await command("prompt", { message });
+    const { id } = await command("prompt", { message, images });
     await waitFor(f => f.type === "prompt_result" && f.id === id, start);
     return start;
   }
@@ -111,6 +111,30 @@ async function runOmp(flags, scenario, agentDir) {
     await rm(temporary, { recursive: true, force: true });
   }
 }
+
+test("real omp rescues a 413 without replaying a heavy tool output or changing the original", { timeout: 30000 }, () =>
+  runOmp([], async ({ command, frames, prompt, waitFor, workspace }) => {
+    await writeFile(join(workspace, "proof.txt"), "TURNFLOW_READ_OK\n" + ("LARGE_BODY".repeat(12) + "\n").repeat(100));
+    await prompt("step-1");
+    await prompt("run-read");
+    const before = (await command("get_state")).response.data.sessionId;
+    await command("set_auto_retry", { enabled: true });
+    const start = await prompt("trigger-413");
+    const report = f => f.type === "message_end" && f.message?.role === "assistant" && f.message.content?.[0]?.text?.startsWith('{"images"');
+    const response = await waitFor(report, start);
+    assert.deepEqual(JSON.parse(response.message.content[0].text), { images: [], task: true, heavy: false, tools: 1 });
+    await waitFor(f => f.type === "agent_end", frames.indexOf(response));
+    assert.equal(frames.slice(start).filter(f => f.type === "agent_start").length, 2);
+    assert.equal((await command("get_state")).response.data.sessionId, before);
+    const next = await prompt("check-413");
+    assert.equal(JSON.parse((await waitFor(report, next)).message.content[0].text).heavy, false);
+    const { data } = (await command("get_entries")).response;
+    assert.ok((data.entries instanceof Array ? data.entries : data).some(e => e.message?.role === "toolResult" && JSON.stringify(e).includes("LARGE_BODY")));
+    const at = frames.length;
+    await command("prompt", { message: "/turnflow rescue new" });
+    await waitFor(f => f.type === "message_end" && f.message?.content?.[0]?.text === "LIGHT_OK", at);
+    assert.notEqual((await command("get_state")).response.data.sessionId, before);
+  }));
 
 for (const trigger of ["trigger-cumulative", "trigger-cumulative-code", "trigger-cumulative-persistent"]) {
   test(`real omp moves a cumulative cap to a new session and continues exactly once: ${trigger}`,

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, rmdirSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import test, { after } from "node:test";
 import turnflow from "../index.js";
 
@@ -11,6 +11,119 @@ const assistant = (errorMessage = limit, extra = {}) => ({
   timestamp: 1, provider: "fixture", model: "fixture", ...extra,
 });
 
+
+const oversize = "413 Request Entity Too Large";
+function rescueHost(branch) {
+  const h = harness();
+  h.state.branch = branch;
+  const { ctx } = h;
+  ctx.agent = { kind: "main" };
+  ctx.sessionManager.getBranch = () => [...h.entries, ...h.writes];
+  ctx.sessionManager.getLeafId = () => String(h.entries.length);
+  ctx.sessionManager.buildSessionContext = () => ({ messages: branch });
+  ctx.sessionManager.getSessionFile = () => "parent.jsonl";
+  h.entries = branch.map(message => ({ type: "message", message }));
+  return h;
+}
+const picture = data => ({ type: "image", data, mimeType: "image/png" });
+const upload = (timestamp, ...blocks) => ({ role: "user", timestamp, content: [{ type: "text", text: "compare" }, ...blocks] });
+
+test("rescue does not guess which upload to isolate if timestamps collide", async () => {
+  const h = rescueHost([upload(11, picture("a")), upload(11, picture("b"))]);
+  await h.configure("rescue batch 1");
+  assert.equal(h.sent.length, 0);
+  assert.equal(h.writes.length, 0);
+  assert.match(h.notices.at(-1)[0], /标识重复/);
+});
+
+test("rescue isolates exactly the chosen upload across reload, never the next one", async () => {
+  const original = upload(11, picture("first"), picture("second"));
+  const branch = [original, assistant(oversize)];
+  const h = rescueHost(branch);
+  await h.configure("rescue status");
+  assert.match(h.notices.at(-1)[0], /图片.*2/);
+  assert.equal(h.sent.length, 0);
+  await h.configure("rescue batch 2");
+  assert.equal(h.sent.length, 1);
+  const images = messages => h.request(messages).flatMap(m => Array.isArray(m.content) ? m.content.filter(b => b.type === "image").map(b => b.data) : []);
+  assert.deepEqual(images(branch), ["second"]);
+  h.end(reply("observed"));
+  h.emit("session_start");
+  assert.deepEqual(images([...branch, upload(12, picture("next"))]), ["next"]);
+  assert.equal(original.content.length, 3);
+  assert.doesNotMatch(JSON.stringify(h.writes.at(-1)), /first|second/);
+  await h.configure("rescue restore");
+  assert.deepEqual(images(branch), ["first", "second"]);
+  assert.equal(h.sent.length, 1);
+});
+
+test("rescue ignores cancelled, busy, stale and out-of-range selections", async () => {
+  const branch = [upload(11, picture("material"))];
+  const h = rescueHost(branch);
+  h.ctx.mode = "tui";
+  h.ctx.ui.select = () => undefined;
+  await h.configure("rescue");
+  h.ctx.ui.select = (_, items) => { h.state.session = "other"; return items[0]; };
+  await h.configure("rescue");
+  await h.configure("rescue batch 9");
+  h.state.queued = true;
+  await h.configure("rescue isolate");
+  assert.equal(h.writes.length, 0);
+  assert.deepEqual(h.sent, []);
+});
+
+test("rescue never strips unanswered uploads or retries a pasted or unrelated error", async () => {
+  const big = picture("X".repeat(20000));
+  const branch = [upload(10,big), assistant(oversize), upload(12), assistant(oversize, { timestamp: 14 })];
+  const h = rescueHost(branch);
+  h.ctx.setTimeout = cb => { h.timer = cb; return 1; };
+  h.ctx.clearTimer = () => { h.timer = undefined; };
+  for (const msg of [branch.at(-1), user(oversize), reply(oversize), assistant("400 context_length_exceeded"), assistant("502 upstream: 413"), assistant("413 Request Entity Too Large", { stopReason: "aborted" })]) {
+    h.end(msg);
+    h.emit("agent_end");
+    await h.timer?.();
+  }
+  assert.deepEqual(h.sent, []);
+  assert.deepEqual(h.request(branch), branch);
+});
+
+
+test("rescue file keeps the original text locally and supplies a readable reference instead", async t => {
+  const text = "ABC资料".repeat(3000);
+  const branch = [{ role: "user", timestamp: 41, content: text }];
+  const h = rescueHost(branch);
+  await h.configure("rescue file");
+  const path = h.writes.at(-1).data[0].file;
+  t.after(() => { rmSync(path); rmdirSync(dirname(path)); });
+  assert.equal(readFileSync(path, "utf8"), text);
+  assert.equal(h.sent.length, 1);
+  assert.equal(h.request(branch)[0].content[0].text.includes(path), true);
+  assert.doesNotMatch(JSON.stringify(h.request(branch)), /ABC/);
+  assert.equal(branch[0].content, text);
+});
+
+test("rescue keeps a current image untouched on 413 until explicitly isolated", async () => {
+  const old = { ...reply("ok"), stopReason: "stop", timestamp: 23 };
+  const error = assistant(oversize, { timestamp: 25 });
+  const branch = [upload(22, picture("old".repeat(6000))), old, upload(24, picture("now")), error];
+  const h = rescueHost(branch);
+  h.ctx.setTimeout = cb => { h.timer = cb; return 1; };
+  h.ctx.clearTimer = () => { h.timer = undefined; };
+  h.end(error);
+  await h.emit("agent_end");
+  await h.timer?.();
+  assert.equal(h.sent.length, 1);
+  const projected = h.request(branch);
+  assert.equal(projected[0].content.some(b => b.type === "image"), false);
+  assert.equal(projected[2].content[1].data, "now");
+  h.end(assistant(oversize, { timestamp: 27 }));
+  await h.emit("agent_end");
+  await h.timer?.();
+  assert.equal(h.sent.length, 1);
+  await h.configure("rescue isolate");
+  assert.equal(h.request(branch)[2].content.some(b => b.type === "image"), false);
+});
+
 const sandbox = mkdtempSync(join(tmpdir(), "turnflow-settings-"));
 after(() => rmSync(sandbox, { recursive: true, force: true }));
 const profile = () => mkdtempSync(join(sandbox, "agent-"));
@@ -18,6 +131,7 @@ const profile = () => mkdtempSync(join(sandbox, "agent-"));
 function harness(flag, dir = join(sandbox, "unconfigured")) {
   const handlers = new Map();
   const commands = new Map();
+  const writes = [];
   const calls = [];
   const notices = [];
   const sent = [];
@@ -42,7 +156,9 @@ function harness(flag, dir = join(sandbox, "unconfigured")) {
   const flags = new Map();
   turnflow({
     pi: { getAgentDir: () => dir },
+    appendEntry: (customType, data) => writes.push({ type: "custom", customType, data }),
     sendUserMessage: (...args) => sent.push(args),
+    sendMessage: (...args) => sent.push(args),
     on: (name, handler) => handlers.set(name, handler),
     registerCommand: (name, command) => commands.set(name, command),
     registerFlag: (name, options) => flags.set(name, options),
@@ -52,6 +168,7 @@ function harness(flag, dir = join(sandbox, "unconfigured")) {
   emit("session_start");
   return {
     state, ctx, calls, notices, emit, sent,
+    writes,
     configure: (args = "") => commands.get("turnflow").handler(args, ctx),
     request: messages => emit("context", { messages })?.messages ?? messages,
     end: (...messages) => handlers.get("message_end")({ message: messages.at(-1) }, ctx),
