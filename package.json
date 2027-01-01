@@ -1,7 +1,7 @@
 {
   "name": "omp-turnflow",
-  "version": "0.5.0",
-  "description": "Continue OMP in a linked session on cumulative call limits, with opt-in history folding and turn-limit compaction.",
+  "version": "0.6.0",
+  "description": "Continue OMP in a linked session on demand or at a cumulative call limit, with opt-in history folding and turn-limit compaction.",
   "type": "module",
   "files": ["index.js", "rescue.mjs", "README.md"],
   "omp": {

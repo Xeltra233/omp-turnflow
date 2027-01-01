@@ -39,6 +39,7 @@ export default function fixture(pi) {
         "trigger-cumulative": "400 本会话累计调用已达 100 次上限，请新开会话继续（前面已合格记录不受影响） (type=invalid_request_error param=invalid_request_error)",
         "trigger-cumulative-code": "Error Code invalid_request_error: 本会话累计调用已达 100 次上限，请新开会话继续（前面已合格记录不受影响）",
         "trigger-cumulative-persistent": "Error Code invalid_request_error: 本会话累计调用已达 100 次上限，跨日不清零，重发也可能计次。请新开会话继续，已有合格记录不受影响。",
+        "trigger-cumulative-model": "✘ Error Code invalid_request_error: GPT 本会话累计调用已达 100 次上限，跨日不清零，重发也可能计次。请新开会话继续，已有合格记录不受影响。",
         "trigger-balance": "403 Insufficient account balance (type=INSUFFICIENT_BALANCE)",
         "trigger-model": '404 Model "gpt-6-astra" is not supported (type=model_not_found)',
         "trigger-limit": "400 当前会话模型已回复 105 轮，达到上限。This conversation has reached 105 model turns. (type=invalid_request_error param=session_turn_limit_exceeded)",
@@ -71,8 +72,9 @@ export default function fixture(pi) {
       else if (prompt.includes("excerpts") && prompt.includes("step-1") && !images.length) text = "LIGHT_OK";
       else if (prompt.includes("[turnflow]")) {
         const users = context.messages.filter(m => m.role === "user").map(readText);
-        const capped = users.includes("trigger-cumulative") || users.includes("trigger-cumulative-code") || users.includes("trigger-cumulative-persistent");
+        const capped = users.some(text => text.startsWith("trigger-cumulative"));
         text = users.some(s => s.endsWith("step-1")) && capped && prompt.includes("done-1") ? "HANDOFF_OK" : "HANDOFF_INCOMPLETE";
+        if (users.filter(s => s.endsWith("step-2")).length === 1 && prompt.includes("done-2")) text = "MANUAL_OK";
         if (users.includes("trigger-worker-cap") && !workerRunning && JSON.stringify(context.messages).includes("WORKER_FINISHED_93")) {
           text = "WORKER_HANDOFF_OK";
         }

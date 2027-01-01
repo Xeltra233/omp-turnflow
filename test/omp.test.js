@@ -136,7 +136,19 @@ test("real omp rescues a 413 without replaying a heavy tool output or changing t
     assert.notEqual((await command("get_state")).response.data.sessionId, before);
   }));
 
-for (const trigger of ["trigger-cumulative", "trigger-cumulative-code", "trigger-cumulative-persistent"]) {
+test("real omp manual continue transfers a successful conversation once", { timeout: 30000 }, () =>
+  runOmp([], async ({ command, frames, prompt, waitFor }) => {
+    await prompt("step-2");
+    const before = (await command("get_state")).response.data.sessionId;
+    const start = frames.length;
+    await command("prompt", { message: "/turnflow continue" });
+    await waitFor(f => f.type === "message_end" && f.message?.content?.[0]?.text === "MANUAL_OK", start);
+    await waitFor(f => f.type === "agent_end", start);
+    assert.notEqual((await command("get_state")).response.data.sessionId, before);
+    assert.equal(frames.slice(start).filter(f => f.type === "agent_start").length, 1);
+  }));
+
+for (const trigger of ["trigger-cumulative", "trigger-cumulative-code", "trigger-cumulative-persistent", "trigger-cumulative-model"]) {
   test(`real omp moves a cumulative cap to a new session and continues exactly once: ${trigger}`,
     { timeout: 30000 }, () => runOmp([], scenario));
 

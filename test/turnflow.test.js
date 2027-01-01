@@ -348,19 +348,34 @@ test("cumulative cap warns once without compacting or responding to generic 400s
   assert.equal(h.calls.length, 0);
 });
 
-test("cumulative Error Code rejects quoted text, other codes and incomplete notices", () => {
+test("cumulative cap tolerates model labels, different counts, wrappers and new wording", () => {
+  for (const text of ["✘ " + persistentCap.replace(": ", ": GPT "), persistentCap.replace("100", "101"),
+    persistentCap.replace("跨日不清零，重发也可能计次。", ""), persistentCap + "\nunrelated", codedCap + "\nunrelated",
+    codedCap.replace("100", "101"), codedCap.replace("Error Code invalid_request_error: ", "400 "),
+    "当前对话的请求次数已达上限。请另开一个新对话。", "[model-x] 本会话累计\n调用已达到限额，请开启新会话！",
+    '400: {"error":{"type":"invalid_request_error","message":"GPT 本会话累计调用已超出上限，请新建会话"}}']) {
+    const h = harness();
+    h.end(assistant(text));
+    assert.equal(h.notices.length, 1, text);
+    assert.match(h.notices[0][0], /累计调用已达上限/);
+    assert.equal(h.calls.length, 0);
+  }
+});
+
+test("cumulative cap rejects quotes, other codes and unrelated limits", () => {
   const h = harness();
   h.end(user(codedCap));
   h.end(reply(codedCap));
   h.end(user(persistentCap));
-  for (const text of [persistentCap.replace("100", "101"), persistentCap.replace("请新开会话继续", "请稍后重试"),
-    persistentCap.replace("跨日不清零，重发也可能计次。", ""), `${persistentCap}\nunrelated`,
-    `log: ${codedCap}`, `${codedCap}\nunrelated`, codedCap.replace("100", "101"),
+  for (const text of [persistentCap.replace("请新开会话继续", "请稍后重试"), "账号今日累计调用已达上限，请新开会话",
+    "本会话上下文长度已达上限，请新开会话", "本会话累计调用未达上限，无需新开会话", "请新开会话继续",
+    "当前会话的请求体大小已达上限，请新开会话", "本会话每分钟请求次数已达上限，请稍后重试或新开会话",
+    "400: " + JSON.stringify({error:{message:"bad input",debug:codedCap}}), `log: ${codedCap}`,
     codedCap.replace("invalid_request_error", "server_error"), codedCap.replace("请新开会话继续", "请稍后重试"),
-    codedCap.replace("Error Code invalid_request_error: ", "400 "), "Error Code invalid_request_error: bad input"]) {
+    "Error Code invalid_request_error: bad input"]) {
     h.end(assistant(text));
+    assert.deepEqual(h.notices, [], text);
   }
-  assert.deepEqual(h.notices, []);
   assert.equal(h.calls.length, 0);
 });
 
@@ -450,18 +465,26 @@ test("cumulative cap rejects overlapping switches and never sends to an unconfir
   assert.equal(h.notices.at(-1)[1], "error");
 });
 
-test("cumulative cap cannot switch on a stale error, a reset or a busy session; cancellation never sends", async () => {
+test("automatic handoff rechecks stale errors; manual continue respects reset, queue and cancellation", async () => {
   const h = harness();
   const branch = [entry(user("task")), entry(assistant(cumulative))];
   h.ctx.sessionManager.getBranch = () => branch;
   h.ctx.sessionManager.getSessionFile = () => "old.jsonl";
   let attempts = 0;
   h.ctx.newSession = async () => { attempts++; return { cancelled: true }; };
+  h.ctx.agent = { kind: "main" };
+  let timer;
+  h.ctx.setTimeout = cb => { timer = cb; return 1; };
   for (const tail of [entry(user("new")), entry(reply("done")), entry(assistant("400 bad input")), { type: "reset_boundary" }]) {
+    h.end(assistant(cumulative, { timestamp: attempts + h.notices.length + 1 }));
+    h.emit("agent_end");
     branch.push(tail);
-    await h.configure("continue");
+    await timer();
     branch.pop();
   }
+  branch.push({ type: "reset_boundary" });
+  await h.configure("continue");
+  branch.pop();
   h.state.queued = true;
   await h.configure("continue");
   h.state.queued = false;
@@ -471,6 +494,24 @@ test("cumulative cap cannot switch on a stale error, a reset or a busy session; 
   assert.deepEqual(h.sent, []);
 });
 
+test("manual continue keeps the latest input and successful reply without requiring any particular error", async () => {
+  for (const tail of [[], [reply("new result")], [assistant("private error")], [user("correction")]]) {
+    const h = harness();
+    h.ctx.sessionManager.getBranch = () => [user("task"), ...tail].map(entry);
+    h.ctx.sessionManager.getSessionFile = () => "old.jsonl";
+    const copied = [];
+    h.ctx.newSession = async ({ setup }) => {
+      h.state.session = "next";
+      await setup({ getSessionId: () => "next", appendMessage: m => copied.push(m) });
+      return { cancelled: false };
+    };
+    await h.configure("continue");
+    assert.deepEqual(copied, [user("task"), ...tail.filter(m => m.role === "user")]);
+    assert.equal(h.sent.length, 1);
+    if (tail[0]?.stopReason === "stop") assert.match(h.sent[0][0], /new result/);
+    assert.doesNotMatch(h.sent[0][0], /private error/);
+  }
+});
 test("cumulative cap waits for the child and result delivery, then sends once and stops on a second cap", async () => {
   const h = harness();
   const { ctx } = h;

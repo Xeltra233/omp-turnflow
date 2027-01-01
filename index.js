@@ -5,15 +5,32 @@ import { createRescue } from "./rescue.mjs";
 // Match the error parameter, never prose that merely mentions the limit.
 const TURN_LIMIT_PARAM = /(?:^|[\s(])param=session_turn_limit_exceeded(?=$|[\s)])|"param"\s*:\s*"session_turn_limit_exceeded"/;
 
-// Both formats use a generic error code. Require the full notice in a known envelope.
-const CALL_LIMIT_NOTICE = String.raw`本会话累计调用已达\s*100\s*次上限，(?:请新开会话继续（前面已合格记录不受影响）|跨日不清零，重发也可能计次。请新开会话继续，已有合格记录不受影响。)`;
-const HTTP_CALL_LIMIT = new RegExp(String.raw`^(?:Request failed:\s*)?400\s+${CALL_LIMIT_NOTICE}\s*\(type=invalid_request_error\s+param=invalid_request_error\)(?:\s+raw-http-request=[^\r\n]+)?$`);
-const CODE_CALL_LIMIT = new RegExp(String.raw`^Error Code invalid_request_error:\s*${CALL_LIMIT_NOTICE}$`);
-
+// A generic code isn't enough. Match the session quota and the suggested remedy,
+// not the model, numeric limit, exact wording or trailing provider notes.
 function isCallLimit(message) {
   if (message?.role !== "assistant" || message.stopReason !== "error" || typeof message.errorMessage !== "string") return false;
-  const error = message.errorMessage.trim();
-  return HTTP_CALL_LIMIT.test(error) || CODE_CALL_LIMIT.test(error);
+  let text = message.errorMessage.trim().replace(/^[✘✖×\s]+/u, "");
+  if (TURN_LIMIT_PARAM.test(text)) return false;
+  const http = /^(?:(?:Request failed:|HTTP)\s*|[^\r\n]+? API error \()?(\d{3})\b\)?[:：]?\s*/i.exec(text);
+  if (http) {
+    if (http[1] !== "400") return false;
+    text = text.slice(http[0].length);
+  }
+  if (/^(?:log|日志|引用|example|示例)\s*[:：]|[:：]\s*(?:Request failed:|400\b)/i.test(text)) return false;
+  if (text.startsWith("{")) {
+    let body;
+    try { body = JSON.parse(text); } catch { return false; }
+    const error = body.error ?? body;
+    if (typeof error.message !== "string" || (error.type && error.type !== "invalid_request_error") ||
+        (error.param && error.param !== "invalid_request_error")) return false;
+    text = error.message;
+  }
+  const code = /\bError\s+Code\s+([\w-]+)/i.exec(text);
+  if (code && code[1].toLowerCase() !== "invalid_request_error") return false;
+  const notice = text.split(/\s+raw-http-request=/i, 1)[0].replace(/\s+/g, "");
+  if (/请求(?:体|大小|长度)|每(?:秒|分钟|小时)|上下文长度|(?:未|没有)(?:达到?|超出)|(?:无需|不必|不要|禁止)(?:新开|另开|新建|开启|创建)/.test(notice)) return false;
+  return /(?:会话|对话)[^。；]{0,24}(?:调用|请求)[^。；]{0,32}(?:上限|限额|耗尽|用尽|用完|超限)/.test(notice) &&
+    /(?:(?:新开|另开|新建|重开)(?:一?个)?新?|(?:开|开启|开始|创建|打开|切换到|换到|换|使用)(?:一?个)?新)(?:会话|对话)/.test(notice);
 }
 
 // OMP persists background completions separately from ordinary message entries.
@@ -32,20 +49,8 @@ function taskReport(entry) {
   const excerpt = text.replace(/^<system-notice>\s*|\s*<\/system-notice>$/g, "");
   return `${status}\n${excerpt.length > 4000 ? excerpt.slice(0, 4000) + "…" : excerpt}`;
 }
-// Both paths require an actual failure on the active branch, never a pasted log.
+
 function handoff(branch) {
-  let end = branch.length;
-  while (end) {
-    const entry = branch[--end];
-    if (entry.type === "reset_boundary") return;
-    if (entry.type !== "message") continue;
-    const m = entry.message;
-    // An interrupted retry can leave a final empty abort after the actual error.
-    if (m.role === "assistant" && m.stopReason === "aborted" && !m.content?.length) continue;
-    if (!isCallLimit(m)) return;
-    break;
-  }
-  if (!end) return;
   const boundary = branch.findLastIndex(e => e.type === "reset_boundary" || e.type === "compaction");
   const compact = branch[boundary]?.type === "compaction" ? branch[boundary] : undefined;
   let start = boundary + 1;
@@ -57,7 +62,6 @@ function handoff(branch) {
   for (let i = start; i < branch.length; i++) {
     const report = taskReport(branch[i]);
     if (report) reports.push(report);
-    if (i >= end) continue;
     const { message: m, type } = branch[i];
     if (type !== "message") continue;
     if (m.role === "user" || m.role === "developer") messages.push(m);
@@ -74,14 +78,21 @@ function handoff(branch) {
   return { messages, progress };
 }
 
-async function startSession(ctx, rescue, notes) {
+async function startSession(ctx, rescue, notes, automatic) {
   if (!ctx.isIdle() || ctx.hasPendingMessages() || jobsPending(ctx)) {
     return void ctx.ui.notify("请等当前任务和排队消息结束后再续接。", "warning");
   }
+  const branch = notes ? undefined : ctx.sessionManager.getBranch();
+  if (automatic) {
+    // Only the deferred automatic switch must still be justified by the latest failure.
+    const last = branch.findLast(e => e.type === "reset_boundary" || (e.type === "message" &&
+      !(e.message.role === "assistant" && e.message.stopReason === "aborted" && !e.message.content?.length)));
+    if (!isCallLimit(last?.message)) return;
+  }
   const transfer = notes ? { messages: [], progress: { excerpts: notes, attachments: "未携带，缺少必要材料时先询问" } }
-    : handoff(ctx.sessionManager.getBranch());
-  if (transfer) transfer.messages = rescue.context(transfer.messages, ctx.sessionManager);
-  if (!transfer) return void ctx.ui.notify("当前分支末尾没有可续接的累计调用上限错误。", "warning");
+    : handoff(branch);
+  if (!transfer) return void ctx.ui.notify("当前分支没有可续接的用户输入或摘要。", "warning");
+  transfer.messages = rescue.context(transfer.messages, ctx.sessionManager);
   const oldId = ctx.sessionManager.getSessionId();
   let targetId;
   const { cancelled } = await ctx.newSession({
@@ -415,7 +426,7 @@ function registerGuard(pi) {
   const rescue = createRescue(pi, {
     deferred: true,
     blocked: () => switching,
-    fresh: resume,
+    fresh: (ctx, notes) => resume(ctx, { notes }),
     send: content => pi.sendMessage({ customType: "turnflow:rescue", display: false, content }, { triggerTurn: true }),
     async resize(bytes) {
       const image = new Bun.Image(bytes);
@@ -423,7 +434,7 @@ function registerGuard(pi) {
       return { data: data.toString("base64"), mimeType: "image/jpeg" };
     },
   });
-  const auto = automaticHandoff(pi, resume, rescue);
+  const auto = automaticHandoff(pi, ctx => resume(ctx, { automatic: true }), rescue);
   pi.on("auto_retry_start", rescue.cancel);
   const children = childRecovery(pi);
   pi.on("session_shutdown", () => {
@@ -431,13 +442,13 @@ function registerGuard(pi) {
     children.reset();
     rescue.reset();
   });
-  async function resume(ctx, notes) {
+  async function resume(ctx, { automatic = false, notes } = {}) {
     if (switching) return ctx.ui.notify("正在续接，请勿重复操作。", "warning");
     switching = true;
     auto.stop();
     try {
       const provider = ctx.model?.provider;
-      const transfer = await startSession(ctx, rescue, notes);
+      const transfer = await startSession(ctx, rescue, notes, automatic);
       if (!transfer) return;
       if (notes && (ctx.model?.provider !== provider || !ctx.isIdle() || ctx.hasPendingMessages())) {
         return ctx.ui.notify("新会话正忙或供应商已变化，未发送摘录。请返回原会话核对后再操作。", "warning");
